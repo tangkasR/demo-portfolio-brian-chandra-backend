@@ -1,0 +1,364 @@
+package service_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
+
+	"portfolio-brian-backend/internal/repository"
+	"portfolio-brian-backend/internal/service"
+)
+
+type stubAdminRepo struct {
+	usersByName map[string]repository.AdminUser
+	usersByID   map[string]repository.AdminUser
+	err         error
+}
+
+func (s *stubAdminRepo) FindByUsername(ctx context.Context, username string) (repository.AdminUser, error) {
+	if s.err != nil {
+		return repository.AdminUser{}, s.err
+	}
+	u, ok := s.usersByName[username]
+	if !ok {
+		return repository.AdminUser{}, repository.ErrNotFound
+	}
+	return u, nil
+}
+
+func (s *stubAdminRepo) FindByID(ctx context.Context, id string) (repository.AdminUser, error) {
+	if s.err != nil {
+		return repository.AdminUser{}, s.err
+	}
+	u, ok := s.usersByID[id]
+	if !ok {
+		return repository.AdminUser{}, repository.ErrNotFound
+	}
+	return u, nil
+}
+
+const testJWTSecret = "0123456789abcdef0123456789abcdef"
+
+func TestHashAndVerifyPassword(t *testing.T) {
+	hash1, err := service.HashPassword("StrongPassphrase!2026")
+	if err != nil {
+		t.Fatalf("HashPassword() unexpected error: %v", err)
+	}
+	hash2, err := service.HashPassword("StrongPassphrase!2026")
+	if err != nil {
+		t.Fatalf("HashPassword() unexpected error: %v", err)
+	}
+	if hash1 == hash2 {
+		t.Fatal("HashPassword() produced identical hashes for the same password (salt not random)")
+	}
+	if !strings.HasPrefix(hash1, "$argon2id$v=19$") {
+		t.Fatalf("unexpected hash prefix: %q", hash1)
+	}
+
+	tests := []struct {
+		name     string
+		password string
+		hash     string
+		wantOK   bool
+		wantErr  bool
+	}{
+		{
+			name:     "matching password",
+			password: "StrongPassphrase!2026",
+			hash:     hash1,
+			wantOK:   true,
+		},
+		{
+			name:     "wrong password",
+			password: "WrongPassphrase!2026",
+			hash:     hash1,
+			wantOK:   false,
+		},
+		{
+			name:     "malformed hash format",
+			password: "StrongPassphrase!2026",
+			hash:     "$bcrypt$invalid",
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, err := service.VerifyPassword(tc.password, tc.hash)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("VerifyPassword() error = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if ok != tc.wantOK {
+				t.Errorf("VerifyPassword() = %v, want %v", ok, tc.wantOK)
+			}
+		})
+	}
+
+	if _, err := service.HashPassword("short"); !errors.Is(err, service.ErrInvalidPassword) {
+		t.Errorf("short password error = %v, want ErrInvalidPassword", err)
+	}
+	if _, err := service.HashPassword(strings.Repeat("a", 1025)); !errors.Is(err, service.ErrInvalidPassword) {
+		t.Errorf("oversized password error = %v, want ErrInvalidPassword", err)
+	}
+}
+
+func TestVerifyPasswordBcrypt(t *testing.T) {
+	rawBcrypt, err := bcrypt.GenerateFromPassword([]byte("BcryptSecret#2026"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt.GenerateFromPassword() unexpected error: %v", err)
+	}
+	bcrypt2aHash := string(rawBcrypt)
+	bcrypt2yHash := "$2y$" + bcrypt2aHash[4:]
+
+	tests := []struct {
+		name     string
+		password string
+		hash     string
+		wantOK   bool
+		wantErr  bool
+	}{
+		{
+			name:     "matching bcrypt $2a$ hash",
+			password: "BcryptSecret#2026",
+			hash:     bcrypt2aHash,
+			wantOK:   true,
+		},
+		{
+			name:     "wrong password against bcrypt $2a$ hash",
+			password: "WrongSecret#2026",
+			hash:     bcrypt2aHash,
+			wantOK:   false,
+		},
+		{
+			name:     "matching bcrypt $2y$ generator hash",
+			password: "BcryptSecret#2026",
+			hash:     bcrypt2yHash,
+			wantOK:   true,
+		},
+		{
+			name:     "wrong password against bcrypt $2y$ hash",
+			password: "WrongSecret#2026",
+			hash:     bcrypt2yHash,
+			wantOK:   false,
+		},
+		{
+			name:     "password longer than 72 bytes returns false without error",
+			password: strings.Repeat("a", 80),
+			hash:     bcrypt2aHash,
+			wantOK:   false,
+		},
+		{
+			name:     "malformed bcrypt hash returns error",
+			password: "BcryptSecret#2026",
+			hash:     "$2b$invalid",
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, err := service.VerifyPassword(tc.password, tc.hash)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("VerifyPassword() error = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if ok != tc.wantOK {
+				t.Errorf("VerifyPassword() = %v, want %v", ok, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestIssueAndValidateToken(t *testing.T) {
+	svc, err := service.NewAuthService(&stubAdminRepo{}, testJWTSecret, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewAuthService() unexpected error: %v", err)
+	}
+
+	adminID := "11111111-1111-1111-1111-111111111111"
+	validToken, expiresAt, err := svc.IssueToken(adminID, "brian")
+	if err != nil {
+		t.Fatalf("IssueToken() unexpected error: %v", err)
+	}
+	if expiresAt.Before(time.Now().UTC().Add(23 * time.Hour)) {
+		t.Fatalf("unexpected expiresAt: %v", expiresAt)
+	}
+
+	// Token signed with wrong secret
+	otherSvc, _ := service.NewAuthService(&stubAdminRepo{}, "fedcba9876543210fedcba9876543210", 24*time.Hour)
+	wrongSecretToken, _, _ := otherSvc.IssueToken(adminID, "brian")
+
+	// Token with disallowed HS512 alg
+	hs512Token, _ := jwt.NewWithClaims(jwt.SigningMethodHS512, jwt.RegisteredClaims{
+		Subject:   adminID,
+		Issuer:    "portfolio-brian-backend",
+		Audience:  jwt.ClaimStrings{"portfolio-brian-cms"},
+		IssuedAt:  jwt.NewNumericDate(time.Now().UTC()),
+		ExpiresAt: jwt.NewNumericDate(time.Now().UTC().Add(time.Hour)),
+	}).SignedString([]byte(testJWTSecret))
+
+	// Expired token
+	expiredToken, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+		Subject:   adminID,
+		Issuer:    "portfolio-brian-backend",
+		Audience:  jwt.ClaimStrings{"portfolio-brian-cms"},
+		IssuedAt:  jwt.NewNumericDate(time.Now().UTC().Add(-2 * time.Hour)),
+		ExpiresAt: jwt.NewNumericDate(time.Now().UTC().Add(-1 * time.Hour)),
+	}).SignedString([]byte(testJWTSecret))
+
+	// Wrong issuer / audience
+	wrongAudToken, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+		Subject:   adminID,
+		Issuer:    "portfolio-brian-backend",
+		Audience:  jwt.ClaimStrings{"other-audience"},
+		IssuedAt:  jwt.NewNumericDate(time.Now().UTC()),
+		ExpiresAt: jwt.NewNumericDate(time.Now().UTC().Add(time.Hour)),
+	}).SignedString([]byte(testJWTSecret))
+
+	tests := []struct {
+		name    string
+		token   string
+		wantErr bool
+	}{
+		{name: "valid token", token: validToken},
+		{name: "empty token", token: "", wantErr: true},
+		{name: "tampered token", token: validToken + "x", wantErr: true},
+		{name: "wrong secret", token: wrongSecretToken, wantErr: true},
+		{name: "disallowed HS512 algorithm", token: hs512Token, wantErr: true},
+		{name: "expired token", token: expiredToken, wantErr: true},
+		{name: "wrong audience", token: wrongAudToken, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			claims, err := svc.ValidateToken(tc.token)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateToken() error = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if !tc.wantErr {
+				if claims.AdminID != adminID || claims.Username != "brian" {
+					t.Errorf("unexpected claims: %+v", claims)
+				}
+			} else if !errors.Is(err, service.ErrInvalidToken) {
+				t.Errorf("expected ErrInvalidToken, got %v", err)
+			}
+		})
+	}
+}
+
+func TestAuthServiceLoginAndGetProfile(t *testing.T) {
+	hash, err := service.HashPassword("CorrectPassword#2026")
+	if err != nil {
+		t.Fatalf("HashPassword() unexpected error: %v", err)
+	}
+
+	adminID := "22222222-2222-2222-2222-222222222222"
+	now := time.Now().UTC()
+	user := repository.AdminUser{
+		ID:           adminID,
+		Username:     "brian",
+		PasswordHash: hash,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+
+	repo := &stubAdminRepo{
+		usersByName: map[string]repository.AdminUser{"brian": user},
+		usersByID:   map[string]repository.AdminUser{adminID: user},
+	}
+
+	svc, err := service.NewAuthService(repo, testJWTSecret, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewAuthService() unexpected error: %v", err)
+	}
+
+	t.Run("successful login issues valid JWT", func(t *testing.T) {
+		res, err := svc.Login(context.Background(), " brian ", "CorrectPassword#2026")
+		if err != nil {
+			t.Fatalf("Login() unexpected error: %v", err)
+		}
+		if res.TokenType != "Bearer" || res.AccessToken == "" {
+			t.Fatalf("unexpected token result: %+v", res)
+		}
+		if res.Admin.ID != adminID || res.Admin.Username != "brian" {
+			t.Errorf("unexpected admin profile: %+v", res.Admin)
+		}
+		claims, err := svc.ValidateToken(res.AccessToken)
+		if err != nil || claims.AdminID != adminID {
+			t.Fatalf("issued token failed validation: claims=%+v err=%v", claims, err)
+		}
+	})
+
+	t.Run("unknown username returns ErrInvalidCredentials", func(t *testing.T) {
+		_, err := svc.Login(context.Background(), "unknown", "CorrectPassword#2026")
+		if !errors.Is(err, service.ErrInvalidCredentials) {
+			t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+		}
+	})
+
+	t.Run("wrong password returns ErrInvalidCredentials", func(t *testing.T) {
+		_, err := svc.Login(context.Background(), "brian", "WrongPassword#2026")
+		if !errors.Is(err, service.ErrInvalidCredentials) {
+			t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+		}
+	})
+
+	t.Run("GetProfile returns profile for valid admin", func(t *testing.T) {
+		profile, err := svc.GetProfile(context.Background(), adminID)
+		if err != nil {
+			t.Fatalf("GetProfile() unexpected error: %v", err)
+		}
+		if profile.ID != adminID || profile.Username != "brian" {
+			t.Errorf("unexpected profile: %+v", profile)
+		}
+	})
+
+	t.Run("GetProfile rejects invalid UUID", func(t *testing.T) {
+		_, err := svc.GetProfile(context.Background(), "not-a-uuid")
+		if !errors.Is(err, service.ErrAdminNotFound) {
+			t.Fatalf("expected ErrAdminNotFound, got %v", err)
+		}
+	})
+
+	t.Run("GetProfile returns ErrAdminNotFound when missing", func(t *testing.T) {
+		_, err := svc.GetProfile(context.Background(), "33333333-3333-3333-3333-333333333333")
+		if !errors.Is(err, service.ErrAdminNotFound) {
+			t.Fatalf("expected ErrAdminNotFound, got %v", err)
+		}
+	})
+
+	t.Run("Login succeeds with bcrypt $2y$ password hash", func(t *testing.T) {
+		rawBcrypt, err := bcrypt.GenerateFromPassword([]byte("GeneratorPass!2026"), bcrypt.MinCost)
+		if err != nil {
+			t.Fatalf("bcrypt.GenerateFromPassword() unexpected error: %v", err)
+		}
+		bcrypt2y := "$2y$" + string(rawBcrypt)[4:]
+		bcryptUser := repository.AdminUser{
+			ID:           adminID,
+			Username:     "brian-bcrypt",
+			PasswordHash: bcrypt2y,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		bcryptRepo := &stubAdminRepo{
+			usersByName: map[string]repository.AdminUser{"brian-bcrypt": bcryptUser},
+			usersByID:   map[string]repository.AdminUser{adminID: bcryptUser},
+		}
+		bcryptSvc, err := service.NewAuthService(bcryptRepo, testJWTSecret, 24*time.Hour)
+		if err != nil {
+			t.Fatalf("NewAuthService() unexpected error: %v", err)
+		}
+
+		res, err := bcryptSvc.Login(context.Background(), "brian-bcrypt", "GeneratorPass!2026")
+		if err != nil {
+			t.Fatalf("Login() unexpected error: %v", err)
+		}
+		if res.AccessToken == "" || res.Admin.Username != "brian-bcrypt" {
+			t.Errorf("unexpected login result: %+v", res)
+		}
+	})
+}

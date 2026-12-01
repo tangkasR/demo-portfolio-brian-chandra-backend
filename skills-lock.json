@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "skills": {
+    "api-security-best-practices": {
+      "source": "sickn33/agentic-awesome-skills",
+      "commit": "23ea692be83d0f04a247d32c44afbb730a7adeb1",
+      "sourceType": "github",
+      "skillPath": "skills/api-security-best-practices/SKILL.md",
+      "computedHash": "37a80c0cbf22d07762159adbe81ee7e6cf34f82ce7583e2169cf2093d47de19c"
+    },
+    "golang-pro": {
+      "source": "Jeffallan/claude-skills",
+      "commit": "f0bd7caf859d265bcb7399a491f7ebdf87d7fc5c",
+      "sourceType": "github",
+      "skillPath": "plugin/skills/golang-pro/SKILL.md",
+      "computedHash": "42baae6f627af3ebd5332975723304cb33d68cc570c37eda534db4aea9852f3b"
+    },
+    "supabase-postgres-best-practices": {
+      "source": "supabase/agent-skills",
+      "commit": "c9be0e931b7930f7d02126d04774d904c381e7d7",
+      "sourceType": "github",
+      "skillPath": "skills/supabase-postgres-best-practices/SKILL.md",
+      "computedHash": "3eb972c2d7c818e544e35cc33ea8d7147d4d78ae08142ef40037b0fbac7a2505"
+    }
+  }
+}

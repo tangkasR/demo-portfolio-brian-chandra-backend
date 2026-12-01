@@ -1,0 +1,14 @@
+# Local environment secrets (never commit .env)
+.env
+.env.*
+!.env.example
+
+# Build & test outputs
+bin/
+*.exe
+*.test
+coverage.out
+
+# Local Node/Vercel artifacts
+node_modules/
+.vercel/
