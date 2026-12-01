@@ -7,7 +7,7 @@
 
 ## Directory Layout
 - `api/index.go`: Vercel Go Serverless entrypoint (`package handler`, `func Handler(w http.ResponseWriter, r *http.Request)`) delegating all requests to the `sync.Once`-initialized `internal/app.GetShared()` router.
-- `vercel.json`: Vercel deployment config routing `/(.*)` to `/api/index.go` with `maxDuration: 30`.
+- `vercel.json`: Vercel deployment config (`"framework": null` to bypass Go Framework Preset detection of `cmd/api/main.go`) routing `/(.*)` to `/api/index.go` with `maxDuration: 30`.
 - `cmd/api/main.go`: Local HTTP server entrypoint calling `app.New(ctx, logger)` with `http.Server` timeouts and graceful shutdown (`SIGINT`/`SIGTERM`).
 - `cmd/seed-admin/main.go`: Idempotent CLI tool to seed the initial `admin_users` account (`-username`/`-password` flags or `ADMIN_USERNAME`/`ADMIN_PASSWORD` env vars) using Argon2id hashing and `ON CONFLICT (username) DO NOTHING`.
 - `internal/app/app.go`: Thread-safe shared bootstrap (`New`, `GetShared` via `sync.Once`, `Close`) assembling config, `pgxpool`, Neon Storage client, repositories, services, handlers, middleware (`Recover`, `RequestLogger`, `SecurityHeaders`, `CORS`, `Timeout`, `LoginRateLimiter`, `RequireAdminAuth`), and HTTP mux routes.

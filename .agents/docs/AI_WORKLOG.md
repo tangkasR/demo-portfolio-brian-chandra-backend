@@ -313,3 +313,17 @@ Format tiap entri baru:
   - `go vet ./...`: lolos (exit code 0).
   - `go test -v -count=1 ./...`: seluruh package lolos (`internal/config`, `internal/handler`, `internal/middleware`, `internal/service`, dan `internal/storage`, exit code 0).
   - `go build ./...`: lolos (exit code 0).
+
+---
+
+## [Vercel Build Fix] - Set `"framework": null` di `vercel.json` untuk Mencegah Error `unused_function`
+- **Tanggal & Waktu:** 2026-12-01 18:56 WIB
+- **Ringkasan Perubahan:** Menambahkan `"framework": null` pada `vercel.json` agar Vercel tidak memicu *Go Framework Preset* (yang otomatis menjalankan `cmd/api/main.go` dan melewati direktori `api/`), sehingga `api/index.go` dikompilasi sebagai Vercel Serverless Function dan cocok dengan blok `"functions": { "api/index.go": { "maxDuration": 30 } }`.
+- **File Dibuat / Diubah:**
+  - `vercel.json` (diperbarui: tambah `"framework": null`)
+  - `.agents/docs/ARCHITECTURE.md`, `.agents/docs/AI_WORKLOG.md` (diperbarui)
+- **Keamanan, Skalabilitas & Dampak DB/Storage:**
+  - Tidak ada perubahan kode runtime/DB/storage; memastikan seluruh request produksi dieksekusi melalui `api/index.go` + `internal/app.GetShared()`.
+- **Verifikasi:**
+  - `go vet ./...`: lolos (exit code 0).
+  - `go build ./...`: lolos (exit code 0).
