@@ -327,3 +327,20 @@ Format tiap entri baru:
 - **Verifikasi:**
   - `go vet ./...`: lolos (exit code 0).
   - `go build ./...`: lolos (exit code 0).
+
+---
+
+## [Vercel Go Builder Fix] - Pindahkan `internal/app` ke `pkg/app`
+- **Tanggal & Waktu:** 2026-12-01 19:02 WIB
+- **Ringkasan Perubahan:** Memperbaiki error build Vercel `use of internal package portfolio-brian-backend/internal/app not allowed` (terjadi karena `@vercel/go` membungkus `api/index.go` dalam package `handler/api` di luar prefix module) dengan memindahkan `internal/app/app.go` ke `pkg/app/app.go` dan memperbarui import di `api/index.go` serta `cmd/api/main.go`.
+- **File Dibuat / Diubah:**
+  - `pkg/app/app.go` (dipindahkan dari `internal/app/app.go`)
+  - `api/index.go`, `cmd/api/main.go` (diperbarui: import `portfolio-brian-backend/pkg/app`)
+  - `.agents/docs/ARCHITECTURE.md`, `.agents/skills/SKILL.md`, `.agents/docs/AI_WORKLOG.md` (diperbarui)
+- **Keamanan, Skalabilitas & Dampak DB/Storage:**
+  - Hanya memindahkan package facade inisialisasi (`pkg/app`) agar dapat diimpor wrapper Vercel, sementara seluruh repository/service/config/database/storage tetap terlindungi di dalam `internal/`.
+- **Verifikasi:**
+  - `gofmt -l .`: bersih.
+  - `go vet ./...`: lolos (exit code 0).
+  - `go test -v -count=1 ./...`: seluruh package lolos (exit code 0).
+  - `go build ./...`: lolos (exit code 0).

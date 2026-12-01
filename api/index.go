@@ -4,7 +4,7 @@ package handler
 import (
 	"net/http"
 
-	"portfolio-brian-backend/internal/app"
+	"portfolio-brian-backend/pkg/app"
 )
 
 // Handler dispatches incoming Vercel Serverless requests through the shared application router.

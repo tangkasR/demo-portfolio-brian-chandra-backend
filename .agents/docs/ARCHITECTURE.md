@@ -6,11 +6,11 @@
 - **Target Runtime:** Vercel Serverless Functions (Free Tier via `api/index.go` + `vercel.json`) and local HTTP server (`cmd/api/main.go`), backed by PostgreSQL on Neon (`pgxpool`) and a private Neon Object Storage bucket (`bucket-portfolio-brian-chandra`, S3-compatible).
 
 ## Directory Layout
-- `api/index.go`: Vercel Go Serverless entrypoint (`package handler`, `func Handler(w http.ResponseWriter, r *http.Request)`) delegating all requests to the `sync.Once`-initialized `internal/app.GetShared()` router.
+- `api/index.go`: Vercel Go Serverless entrypoint (`package handler`, `func Handler(w http.ResponseWriter, r *http.Request)`) delegating all requests to the `sync.Once`-initialized `pkg/app.GetShared()` router.
 - `vercel.json`: Vercel deployment config (`"framework": null` to bypass Go Framework Preset detection of `cmd/api/main.go`) routing `/(.*)` to `/api/index.go` with `maxDuration: 30`.
 - `cmd/api/main.go`: Local HTTP server entrypoint calling `app.New(ctx, logger)` with `http.Server` timeouts and graceful shutdown (`SIGINT`/`SIGTERM`).
 - `cmd/seed-admin/main.go`: Idempotent CLI tool to seed the initial `admin_users` account (`-username`/`-password` flags or `ADMIN_USERNAME`/`ADMIN_PASSWORD` env vars) using Argon2id hashing and `ON CONFLICT (username) DO NOTHING`.
-- `internal/app/app.go`: Thread-safe shared bootstrap (`New`, `GetShared` via `sync.Once`, `Close`) assembling config, `pgxpool`, Neon Storage client, repositories, services, handlers, middleware (`Recover`, `RequestLogger`, `SecurityHeaders`, `CORS`, `Timeout`, `LoginRateLimiter`, `RequireAdminAuth`), and HTTP mux routes.
+- `pkg/app/app.go`: Thread-safe shared bootstrap (`New`, `GetShared` via `sync.Once`, `Close`) assembling config, `pgxpool`, Neon Storage client, repositories, services, handlers, middleware (`Recover`, `RequestLogger`, `SecurityHeaders`, `CORS`, `Timeout`, `LoginRateLimiter`, `RequireAdminAuth`), and HTTP mux routes.
 - `internal/config/`:
   - `config.go`: Environment loading and strict validation for `APP_ENV`, `PORT`, `HTTP_*` timeouts (`HTTP_REQUEST_TIMEOUT` default `15s`), `DATABASE_URL` + `DB_*` pool limits (`DB_MAX_CONNS=2`, `DB_MIN_CONNS=0`, `DB_MAX_CONN_LIFETIME=15m`, `DB_MAX_CONN_IDLE_TIME=2m`), Neon Object Storage (`NEON_BUCKET_NAME`, `NEON_STORAGE_ENDPOINT`, `NEON_STORAGE_REGION`, `NEON_STORAGE_ACCESS_KEY`, `NEON_STORAGE_SECRET_KEY`, `SIGNED_URL_TTL` default `5m` max `15m`, `STORAGE_OP_TIMEOUT` default `15s`), `JWT_SECRET` (min 32 chars), `JWT_TTL` (default `24h`, max `72h`), and `CORS_ALLOWED_ORIGINS` (explicit `http`/`https` origins, wildcard `*` rejected), plus `slog.LogValuer` secret redaction.
   - `config_test.go`, `dotenv.go`, `dotenv_test.go`: Config tests and local `.env` loader.

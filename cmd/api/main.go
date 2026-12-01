@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"syscall"
 
-	"portfolio-brian-backend/internal/app"
+	"portfolio-brian-backend/pkg/app"
 )
 
 func main() {
