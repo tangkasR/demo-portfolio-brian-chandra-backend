@@ -214,6 +214,21 @@ func GenerateProjectObjectKey(projectID, category, ext string) (string, error) {
 	return fmt.Sprintf("projects/%s/%s/%s%s", cleanID, category, uid, ext), nil
 }
 
+// GenerateGearItemObjectKey generates structured keys: gears/{gearID}/items/{uuid}{ext}.
+func GenerateGearItemObjectKey(gearID, ext string) (string, error) {
+	cleanID := strings.TrimSpace(gearID)
+	if !isValidUUID(cleanID) {
+		return "", errors.New("invalid gear ID for storage key")
+	}
+
+	uid, err := GenerateUUIDv4()
+	if err != nil {
+		return "", err
+	}
+
+	return fmt.Sprintf("gears/%s/items/%s%s", cleanID, uid, ext), nil
+}
+
 func detectAllowedImageType(data []byte) (contentType string, ext string, ok bool) {
 	sniffed := http.DetectContentType(data)
 
@@ -361,6 +376,7 @@ func deleteObjectQuietly(ctx context.Context, store storage.ObjectStore, logger 
 type PresignUploadInput struct {
 	Purpose     string  `json:"purpose"`
 	ProjectID   *string `json:"project_id"`
+	GearID      *string `json:"gear_id"`
 	ContentType string  `json:"content_type"`
 	SizeBytes   int64   `json:"size_bytes"`
 	Filename    *string `json:"filename"`
@@ -422,16 +438,29 @@ func (s *MediaService) PresignUpload(ctx context.Context, input PresignUploadInp
 	)
 
 	switch purpose {
-	case "profile", "gear":
+	case "profile":
 		ext, maxBytes, err = validatePresignImageParams(mediaType, input.SizeBytes, filename)
 		if err != nil {
 			return PresignUploadResponse{}, err
 		}
-		prefix := "profile"
-		if purpose == "gear" {
-			prefix = "gears"
+		key, err = GenerateObjectKey("profile", ext)
+		if err != nil {
+			return PresignUploadResponse{}, err
 		}
-		key, err = GenerateObjectKey(prefix, ext)
+	case "gear", "gear_item":
+		ext, maxBytes, err = validatePresignImageParams(mediaType, input.SizeBytes, filename)
+		if err != nil {
+			return PresignUploadResponse{}, err
+		}
+		if input.GearID != nil && strings.TrimSpace(*input.GearID) != "" {
+			cleanGearID := strings.TrimSpace(*input.GearID)
+			if !isValidUUID(cleanGearID) {
+				return PresignUploadResponse{}, ValidationError{Message: "gear_id must be a valid UUID"}
+			}
+			key, err = GenerateGearItemObjectKey(cleanGearID, ext)
+		} else {
+			key, err = GenerateObjectKey("gears", ext)
+		}
 		if err != nil {
 			return PresignUploadResponse{}, err
 		}
@@ -466,7 +495,7 @@ func (s *MediaService) PresignUpload(ctx context.Context, input PresignUploadInp
 			return PresignUploadResponse{}, err
 		}
 	default:
-		return PresignUploadResponse{}, ValidationError{Message: "purpose must be one of: profile, gear, project_cover, project_gallery, project_video"}
+		return PresignUploadResponse{}, ValidationError{Message: "purpose must be one of: profile, gear, gear_item, project_cover, project_gallery, project_video"}
 	}
 
 	uploadURL, err := s.store.GeneratePresignedUploadURL(ctx, key, mediaType, input.SizeBytes)

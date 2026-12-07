@@ -78,17 +78,25 @@ func (r *stubProfileRepo) Upsert(ctx context.Context, info repository.PersonalIn
 }
 
 type stubGearRepo struct {
-	items     []repository.Gear
+	gears     []repository.Gear
+	gearItems []repository.GearItem
 	createErr error
 	updateErr error
 }
 
 func (r *stubGearRepo) List(ctx context.Context, activeOnly bool, limit, offset int) ([]repository.Gear, int, error) {
-	return r.items, len(r.items), nil
+	out := make([]repository.Gear, 0, len(r.gears))
+	for _, g := range r.gears {
+		if activeOnly && !g.IsActive {
+			continue
+		}
+		out = append(out, g)
+	}
+	return out, len(out), nil
 }
 
 func (r *stubGearRepo) GetByID(ctx context.Context, id string) (repository.Gear, error) {
-	for _, g := range r.items {
+	for _, g := range r.gears {
 		if g.ID == id {
 			return g, nil
 		}
@@ -103,7 +111,7 @@ func (r *stubGearRepo) Create(ctx context.Context, g repository.Gear) (repositor
 	g.ID = "11111111-1111-1111-1111-111111111111"
 	g.CreatedAt = time.Now().UTC()
 	g.UpdatedAt = g.CreatedAt
-	r.items = append(r.items, g)
+	r.gears = append(r.gears, g)
 	return g, nil
 }
 
@@ -111,21 +119,100 @@ func (r *stubGearRepo) Update(ctx context.Context, g repository.Gear) (repositor
 	if r.updateErr != nil {
 		return repository.Gear{}, r.updateErr
 	}
-	for i, cur := range r.items {
+	for i, cur := range r.gears {
 		if cur.ID == g.ID {
 			g.CreatedAt = cur.CreatedAt
 			g.UpdatedAt = time.Now().UTC()
-			r.items[i] = g
+			r.gears[i] = g
 			return g, nil
 		}
 	}
 	return repository.Gear{}, repository.ErrNotFound
 }
 
-func (r *stubGearRepo) Delete(ctx context.Context, id string) (string, error) {
-	for i, cur := range r.items {
+func (r *stubGearRepo) DeleteWithMediaKeys(ctx context.Context, id string) ([]string, error) {
+	found := false
+	for i, cur := range r.gears {
 		if cur.ID == id {
-			r.items = append(r.items[:i], r.items[i+1:]...)
+			r.gears = append(r.gears[:i], r.gears[i+1:]...)
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, repository.ErrNotFound
+	}
+
+	keys := make([]string, 0)
+	remaining := make([]repository.GearItem, 0, len(r.gearItems))
+	for _, item := range r.gearItems {
+		if item.GearID == id {
+			keys = append(keys, item.ImageObjectKey)
+			continue
+		}
+		remaining = append(remaining, item)
+	}
+	r.gearItems = remaining
+	return keys, nil
+}
+
+func (r *stubGearRepo) ListItemsByGearIDs(ctx context.Context, gearIDs []string, activeOnly bool) (map[string][]repository.GearItem, error) {
+	allowed := make(map[string]struct{}, len(gearIDs))
+	for _, id := range gearIDs {
+		allowed[id] = struct{}{}
+	}
+	grouped := make(map[string][]repository.GearItem, len(gearIDs))
+	for _, item := range r.gearItems {
+		if _, ok := allowed[item.GearID]; !ok {
+			continue
+		}
+		if activeOnly && !item.IsActive {
+			continue
+		}
+		grouped[item.GearID] = append(grouped[item.GearID], item)
+	}
+	return grouped, nil
+}
+
+func (r *stubGearRepo) GetItemByID(ctx context.Context, gearID, itemID string) (repository.GearItem, error) {
+	for _, item := range r.gearItems {
+		if item.GearID == gearID && item.ID == itemID {
+			return item, nil
+		}
+	}
+	return repository.GearItem{}, repository.ErrNotFound
+}
+
+func (r *stubGearRepo) CreateItem(ctx context.Context, item repository.GearItem) (repository.GearItem, error) {
+	if r.createErr != nil {
+		return repository.GearItem{}, r.createErr
+	}
+	item.ID = "22222222-2222-4222-8222-22222222222" + string(rune('1'+len(r.gearItems)))
+	item.CreatedAt = time.Now().UTC()
+	item.UpdatedAt = item.CreatedAt
+	r.gearItems = append(r.gearItems, item)
+	return item, nil
+}
+
+func (r *stubGearRepo) UpdateItem(ctx context.Context, item repository.GearItem) (repository.GearItem, error) {
+	if r.updateErr != nil {
+		return repository.GearItem{}, r.updateErr
+	}
+	for i, cur := range r.gearItems {
+		if cur.GearID == item.GearID && cur.ID == item.ID {
+			item.CreatedAt = cur.CreatedAt
+			item.UpdatedAt = time.Now().UTC()
+			r.gearItems[i] = item
+			return item, nil
+		}
+	}
+	return repository.GearItem{}, repository.ErrNotFound
+}
+
+func (r *stubGearRepo) DeleteItem(ctx context.Context, gearID, itemID string) (string, error) {
+	for i, cur := range r.gearItems {
+		if cur.GearID == gearID && cur.ID == itemID {
+			r.gearItems = append(r.gearItems[:i], r.gearItems[i+1:]...)
 			return cur.ImageObjectKey, nil
 		}
 	}
@@ -267,28 +354,62 @@ func TestGearServiceLifecycleAndCleanup(t *testing.T) {
 		t.Fatalf("NewGearService() error: %v", err)
 	}
 
+	// Create parent gear category.
+	category, err := svc.Create(context.Background(), service.GearInput{
+		Title: "Camera",
+	})
+	if err != nil {
+		t.Fatalf("Create() gear category error: %v", err)
+	}
+	if category.Title != "Camera" || category.Items == nil || len(category.Items) != 0 {
+		t.Fatalf("unexpected created category: %+v", category)
+	}
+
+	// Create multiple child gear items under the category.
 	pngBytes := encodeTestPNG(t, 200, 150)
-	created, err := svc.Create(context.Background(), service.GearInput{
-		Title: "Sony A7 IV",
+	item1, err := svc.CreateItem(context.Background(), category.ID, service.GearItemInput{
+		Name: "Sony A7 III",
 		Image: &service.ImageUpload{
 			Reader:      bytes.NewReader(pngBytes),
-			Filename:    "a7iv.png",
+			Filename:    "a7iii.png",
 			ContentType: "image/png",
 		},
 	})
 	if err != nil {
-		t.Fatalf("Create() error: %v", err)
+		t.Fatalf("CreateItem(1) error: %v", err)
 	}
-	if !strings.Contains(created.ImageURL, "X-Amz-Signature") {
-		t.Errorf("expected presigned ImageURL, got %q", created.ImageURL)
+	if !strings.Contains(item1.ImageURL, "X-Amz-Signature") || item1.GearID != category.ID {
+		t.Errorf("expected presigned ImageURL and matching GearID, got %+v", item1)
 	}
 
-	firstKey := repo.items[0].ImageObjectKey
+	item2, err := svc.CreateItem(context.Background(), category.ID, service.GearItemInput{
+		Name: "DJI Osmo Pocket 4",
+		Image: &service.ImageUpload{
+			Reader:      bytes.NewReader(pngBytes),
+			Filename:    "osmo.png",
+			ContentType: "image/png",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateItem(2) error: %v", err)
+	}
 
-	// Update with replacement image deletes old object.
+	firstItem1Key := repo.gearItems[0].ImageObjectKey
+	item2Key := repo.gearItems[1].ImageObjectKey
+
+	// List returns parent categories with nested signed child items.
+	listed, total, err := svc.List(context.Background(), true, 10, 0)
+	if err != nil {
+		t.Fatalf("List() error: %v", err)
+	}
+	if total != 1 || len(listed) != 1 || len(listed[0].Items) != 2 {
+		t.Fatalf("expected 1 category with 2 items, got total=%d listed=%+v", total, listed)
+	}
+
+	// Update child item with replacement image deletes old object.
 	jpegBytes := encodeTestJPEG(t, 160, 120)
-	updated, err := svc.Update(context.Background(), created.ID, service.GearInput{
-		Title: "Sony A7R V",
+	updatedItem1, err := svc.UpdateItem(context.Background(), category.ID, item1.ID, service.GearItemInput{
+		Name: "Sony A7R V",
 		Image: &service.ImageUpload{
 			Reader:      bytes.NewReader(jpegBytes),
 			Filename:    "a7rv.jpg",
@@ -296,31 +417,44 @@ func TestGearServiceLifecycleAndCleanup(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("Update() error: %v", err)
+		t.Fatalf("UpdateItem() error: %v", err)
 	}
-	if updated.Title != "Sony A7R V" {
-		t.Errorf("updated title = %q, want Sony A7R V", updated.Title)
+	if updatedItem1.Name != "Sony A7R V" {
+		t.Errorf("updated name = %q, want Sony A7R V", updatedItem1.Name)
 	}
-	if len(store.deleted) != 1 || store.deleted[0] != firstKey {
-		t.Errorf("expected old gear key %q deleted, got %v", firstKey, store.deleted)
+	if len(store.deleted) != 1 || store.deleted[0] != firstItem1Key {
+		t.Errorf("expected old gear item key %q deleted, got %v", firstItem1Key, store.deleted)
 	}
 
-	secondKey := repo.items[0].ImageObjectKey
+	secondItem1Key := repo.gearItems[0].ImageObjectKey
 	store.deleted = nil
 
-	// Delete removes DB record and storage object.
-	if err := svc.Delete(context.Background(), created.ID); err != nil {
-		t.Fatalf("Delete() error: %v", err)
+	// Delete single child item removes DB row and its image object.
+	if err := svc.DeleteItem(context.Background(), category.ID, item2.ID); err != nil {
+		t.Fatalf("DeleteItem() error: %v", err)
 	}
-	if len(store.deleted) != 1 || store.deleted[0] != secondKey {
-		t.Errorf("expected gear key %q deleted on record removal, got %v", secondKey, store.deleted)
+	if len(store.deleted) != 1 || store.deleted[0] != item2Key {
+		t.Errorf("expected gear item key %q deleted on item removal, got %v", item2Key, store.deleted)
 	}
 
-	// Create DB failure cleans up uploaded object.
+	// Delete parent category cascades and cleans up all remaining child item keys.
+	store.deleted = nil
+	if err := svc.Delete(context.Background(), category.ID); err != nil {
+		t.Fatalf("Delete() parent gear error: %v", err)
+	}
+	if len(store.deleted) != 1 || store.deleted[0] != secondItem1Key {
+		t.Errorf("expected remaining child gear item key %q deleted on parent removal, got %v", secondItem1Key, store.deleted)
+	}
+
+	// CreateItem DB failure rolls back uploaded object.
+	cat2, err := svc.Create(context.Background(), service.GearInput{Title: "Lens"})
+	if err != nil {
+		t.Fatalf("Create() second category error: %v", err)
+	}
 	repo.createErr = errors.New("insert failed")
 	store.deleted = nil
-	_, err = svc.Create(context.Background(), service.GearInput{
-		Title: "Lens 35mm",
+	_, err = svc.CreateItem(context.Background(), cat2.ID, service.GearItemInput{
+		Name: "Lens 35mm",
 		Image: &service.ImageUpload{
 			Reader:      bytes.NewReader(pngBytes),
 			Filename:    "lens.png",
@@ -328,10 +462,10 @@ func TestGearServiceLifecycleAndCleanup(t *testing.T) {
 		},
 	})
 	if err == nil {
-		t.Fatal("expected Create error on DB failure")
+		t.Fatal("expected CreateItem error on DB failure")
 	}
 	if len(store.deleted) != 1 {
-		t.Errorf("expected uploaded gear image rollback deletion, got %v", store.deleted)
+		t.Errorf("expected uploaded gear item image rollback deletion, got %v", store.deleted)
 	}
 }
 
@@ -401,30 +535,37 @@ func TestProfileAndGearServicesAcceptPreuploadedObjectKey(t *testing.T) {
 
 	gearRepo := &stubGearRepo{}
 	gearSvc, _ := service.NewGearService(gearRepo, store, logger)
-	gearKey1 := "gears/camera1.webp"
-	gearKey2 := "gears/camera2.webp"
+	gearKey1 := "gears/11111111-1111-1111-1111-111111111111/items/camera1.webp"
+	gearKey2 := "gears/11111111-1111-1111-1111-111111111111/items/camera2.webp"
 	store.deleted = nil
 
-	g1, err := gearSvc.Create(context.Background(), service.GearInput{
-		Title:          "Sony A7 IV",
+	gCategory, err := gearSvc.Create(context.Background(), service.GearInput{
+		Title: "Camera",
+	})
+	if err != nil {
+		t.Fatalf("Gear Create error: %v", err)
+	}
+
+	item1, err := gearSvc.CreateItem(context.Background(), gCategory.ID, service.GearItemInput{
+		Name:           "Sony A7 IV",
 		ImageObjectKey: &gearKey1,
 		ImageWidth:     &w,
 		ImageHeight:    &h,
 	})
 	if err != nil {
-		t.Fatalf("Gear Create with object_key error: %v", err)
+		t.Fatalf("Gear CreateItem with object_key error: %v", err)
 	}
-	if !strings.Contains(g1.ImageURL, gearKey1) {
-		t.Errorf("unexpected gear ImageURL: %q", g1.ImageURL)
+	if !strings.Contains(item1.ImageURL, gearKey1) {
+		t.Errorf("unexpected gear item ImageURL: %q", item1.ImageURL)
 	}
 
-	if _, err := gearSvc.Update(context.Background(), g1.ID, service.GearInput{
-		Title:          "Sony A7 IV",
+	if _, err := gearSvc.UpdateItem(context.Background(), gCategory.ID, item1.ID, service.GearItemInput{
+		Name:           "Sony A7 IV",
 		ImageObjectKey: &gearKey2,
 	}); err != nil {
-		t.Fatalf("Gear Update with replacement object_key error: %v", err)
+		t.Fatalf("Gear UpdateItem with replacement object_key error: %v", err)
 	}
 	if len(store.deleted) != 1 || store.deleted[0] != gearKey1 {
-		t.Errorf("expected old gear key %q deleted, got %v", gearKey1, store.deleted)
+		t.Errorf("expected old gear item key %q deleted, got %v", gearKey1, store.deleted)
 	}
 }

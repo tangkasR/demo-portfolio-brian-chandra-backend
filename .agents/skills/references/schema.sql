@@ -30,10 +30,22 @@ CREATE TABLE advantages (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 3. Perangkat yang Digunakan
+-- 3a. Perangkat yang Digunakan (Kategori / Grup Gear)
 CREATE TABLE gears (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     title VARCHAR(150) NOT NULL,
+    description TEXT,
+    sort_order INT NOT NULL DEFAULT 0,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3b. Item Perangkat per Kategori (1 Kategori Gear -> Banyak Item + Gambar Masing-masing)
+CREATE TABLE gear_items (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    gear_id UUID NOT NULL REFERENCES gears(id) ON DELETE CASCADE,
+    name VARCHAR(150) NOT NULL,
     description TEXT,
     image_object_key TEXT NOT NULL,
     image_width INT,
@@ -115,6 +127,7 @@ CREATE TABLE admin_users (
 
 CREATE INDEX idx_advantages_order ON advantages (is_active, sort_order);
 CREATE INDEX idx_gears_order ON gears (is_active, sort_order);
+CREATE INDEX idx_gear_items_gear_order ON gear_items (gear_id, is_active, sort_order, created_at ASC);
 CREATE INDEX idx_services_order ON services (is_active, sort_order);
 CREATE INDEX idx_workflows_step ON workflows (step_number);
 CREATE INDEX idx_projects_published_order ON projects (is_published, sort_order, created_at DESC);
@@ -131,6 +144,7 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_personal_info_updated_at BEFORE UPDATE ON personal_information FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE TRIGGER trg_advantages_updated_at BEFORE UPDATE ON advantages FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE TRIGGER trg_gears_updated_at BEFORE UPDATE ON gears FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE TRIGGER trg_gear_items_updated_at BEFORE UPDATE ON gear_items FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE TRIGGER trg_services_updated_at BEFORE UPDATE ON services FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE TRIGGER trg_workflows_updated_at BEFORE UPDATE ON workflows FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE TRIGGER trg_projects_updated_at BEFORE UPDATE ON projects FOR EACH ROW EXECUTE FUNCTION set_updated_at();

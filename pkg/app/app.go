@@ -191,9 +191,13 @@ func New(ctx context.Context, logger *slog.Logger) (*App, error) {
 	adminMux.HandleFunc("DELETE /api/admin/advantages/{id}", advantageHandler.DeleteAdmin)
 
 	adminMux.HandleFunc("GET /api/admin/gears", gearHandler.ListAdmin)
+	adminMux.HandleFunc("GET /api/admin/gears/{id}", gearHandler.GetAdminByID)
 	adminMux.HandleFunc("POST /api/admin/gears", gearHandler.CreateAdmin)
 	adminMux.HandleFunc("PUT /api/admin/gears/{id}", gearHandler.UpdateAdmin)
 	adminMux.HandleFunc("DELETE /api/admin/gears/{id}", gearHandler.DeleteAdmin)
+	adminMux.HandleFunc("POST /api/admin/gears/{id}/items", gearHandler.CreateItemAdmin)
+	adminMux.HandleFunc("PUT /api/admin/gears/{id}/items/{itemId}", gearHandler.UpdateItemAdmin)
+	adminMux.HandleFunc("DELETE /api/admin/gears/{id}/items/{itemId}", gearHandler.DeleteItemAdmin)
 
 	adminMux.HandleFunc("GET /api/admin/services", photographyHandler.ListAdmin)
 	adminMux.HandleFunc("POST /api/admin/services", photographyHandler.CreateAdmin)

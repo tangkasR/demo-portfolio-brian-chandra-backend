@@ -344,3 +344,39 @@ Format tiap entri baru:
   - `go vet ./...`: lolos (exit code 0).
   - `go test -v -count=1 ./...`: seluruh package lolos (exit code 0).
   - `go build ./...`: lolos (exit code 0).
+
+---
+
+## [API Contract Documentation] - Dokumentasi API AI-Readable di Root (`API_CONTRACT.md`)
+- **Tanggal & Waktu:** 2026-12-07 20:47 WIB
+- **Ringkasan Perubahan:** Menganalisis seluruh codebase (`pkg/app`, `internal/handler`, `internal/service`, `internal/repository`, `internal/middleware`) dan membuat dokumentasi kontrak API lengkap yang terstruktur agar siap dibaca AI pada workspace frontend.
+- **File Dibuat / Diubah:**
+  - `API_CONTRACT.md` (dibuat di root: daftar 44 route, kontrak TypeScript lengkap, spesifikasi per modul, aturan strict JSON, panduan 2-step presigned upload Vercel <= 5 MB, mapping HTTP status, dan checklist audit mismatch frontend)
+  - `.agents/docs/ARCHITECTURE.md`, `.agents/docs/AI_WORKLOG.md` (diperbarui)
+- **Keamanan, Skalabilitas & Dampak DB/Storage:**
+  - Hanya penambahan dokumentasi; tidak ada perubahan kode Go, SQL, maupun konfigurasi runtime.
+- **Verifikasi:**
+  - Terverifikasi seluruh endpoint, field JSON, tipe data, status code, dan aturan validasi pada `API_CONTRACT.md` cocok 1:1 dengan implementasi Go saat ini (`git status --short` hanya menyentuh file dokumentasi).
+
+---
+
+## [Gears 1-to-Many Refactor] - Pemisahan Kategori `gears` dan Child `gear_items` (Multi-Item & Multi-Image)
+- **Tanggal & Waktu:** 2026-12-07 21:21 WIB
+- **Ringkasan Perubahan:** Merefaktor domain gears dari 1 tabel tunggal menjadi relasi 1-to-many (`gears` sebagai kategori induk seperti `Camera` tanpa gambar, dan `gear_items` sebagai item anak seperti `Sony A7 III`, `DJI Osmo Pocket 4` yang masing-masing memiliki gambar sendiri). Menambahkan endpoint admin detail kategori (`GET /api/admin/gears/{id}`) dan CRUD child item (`/api/admin/gears/{id}/items`, `/api/admin/gears/{id}/items/{itemId}`), serta dukungan `purpose: "gear_item"` dan `gear_id` pada `POST /api/admin/media/presign-upload`.
+- **File Dibuat / Diubah:**
+  - `.agents/skills/references/schema.sql` (diperbarui: hapus kolom gambar di `gears`, tambah tabel `gear_items`, index `idx_gear_items_gear_order`, dan trigger `trg_gear_items_updated_at`)
+  - `internal/repository/gear_repository.go` (diperbarui: tambah struct & query berparameter `GearItem`, batch `ListItemsByGearIDs`, serta `DeleteWithMediaKeys` transaksional untuk cleanup seluruh objek anak sebelum cascade)
+  - `internal/service/media.go` (diperbarui: tambah `GenerateGearItemObjectKey`, field `gear_id`, dan purpose `gear_item` pada `PresignUpload`)
+  - `internal/service/gear_service.go` (diperbarui: nested `Items []GearItemResponse` pada `GearResponse`, `GetByID`, `CreateItem`, `UpdateItem`, `DeleteItem`, validasi parent UUID, rollback DB failure, dan cleanup objek lama/cascade)
+  - `internal/handler/gear_handler.go`, `pkg/app/app.go` (diperbarui: handler JSON kategori `gears`, handler multipart/JSON `gear_items`, dan registrasi 4 route baru di `adminMux`)
+  - `internal/service/content_service_test.go`, `internal/service/media_test.go`, `internal/handler/content_handler_test.go` (diperbarui: cakupan lifecycle parent-child, cascade delete cleanup, pre-uploaded object key, dan `gear_item` presign)
+  - `.agents/docs/ARCHITECTURE.md`, `.agents/docs/AI_WORKLOG.md` (diperbarui)
+- **Keamanan, Skalabilitas & Dampak DB/Storage:**
+  - Seluruh query SQL `gears` dan `gear_items` memakai placeholder berparameter `pgxpool` dan batch `ANY($1::uuid[])` agar bebas N+1 query.
+  - `DeleteWithMediaKeys` mengoleksi seluruh `image_object_key` milik anak sebelum menghapus kategori induk agar tidak meninggalkan file yatim di bucket private Neon Object Storage.
+  - Rute mutasi kategori dan item tetap terproteksi `RequireAdminAuth`, dengan batas gambar `<= 3 MiB` dan validasi magic bytes / `object_key` prefix `gears/`.
+- **Verifikasi:**
+  - `gofmt -l .`: bersih.
+  - `go vet ./...`: lolos (exit code 0).
+  - `go test -v -count=1 ./...`: seluruh package (`internal/config`, `internal/handler`, `internal/middleware`, `internal/service`, `internal/storage`) lolos (`PASS`, exit code 0).
+  - `go build ./...`: lolos (exit code 0).

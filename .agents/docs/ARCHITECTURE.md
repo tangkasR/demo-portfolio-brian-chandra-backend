@@ -26,7 +26,7 @@
   - `media_handler.go`, `media_handler_test.go`: `POST /api/admin/media/presign-upload` for issuing direct-to-Neon presigned PUT URLs (bypassing Vercel's 4.5 MB payload limit).
   - `profile_handler.go`: `GET /api/public/profile` and `PUT /api/admin/profile` (JSON incl. `profile_image_object_key` or `multipart/form-data` with optional image upload).
   - `advantage_handler.go`: Public and admin endpoints for `advantages`, including `PATCH /api/admin/advantages/reorder`.
-  - `gear_handler.go`: Public and admin endpoints for `gears` (`POST`/`PUT` supporting `multipart/form-data` or `application/json` with `image_object_key`) and presigned URL responses.
+  - `gear_handler.go`: Public and admin endpoints for parent `gears` categories (`POST`/`PUT` JSON) and child `gear_items` (`/api/admin/gears/{id}/items*` supporting `multipart/form-data` or `application/json` with `image_object_key`) with nested presigned URL responses.
   - `catalog_handler.go`: Public and admin CRUD handlers for `services` (`PhotographyServiceHandler`) and `workflows` (`WorkflowHandler`).
   - `project_handler.go`, `project_handler_test.go`: Public card list (`GET /api/public/projects` without video or gallery) and admin CRUD endpoints for `projects` (`multipart/form-data` or JSON including `cover_image_object_key` / `video_object_key`) and `project_images` (multi-file upload or JSON `images[].image_object_key` batch, `PATCH` metadata, `DELETE` single image).
   - `share_link_handler.go`, `share_link_handler_test.go`: Private client share endpoints (`GET /api/share/{token}`, `GET /api/share/{token}/projects/{slug}`) and admin share-link / per-IP management endpoints (`/api/admin/share-links*`).
@@ -34,8 +34,8 @@
 - `internal/service/`:
   - `doc.go`, `errors.go`: Shared `ErrNotFound`, `ErrConflict`, share/IP access errors (`ErrShareLinkInactive`, `ErrShareLinkExpired`, `ErrIPBlocked`, `ErrIPExpired`, `ErrStrictIPPolicy`), `ValidationError`, pagination, and input normalization helpers.
   - `auth_service.go`, `auth_service_test.go`: Argon2id hashing, Argon2id + bcrypt (`$2a$`/`$2b$`/`$2y$`) verification, HS256 JWT issuance/validation, login, and profile retrieval.
-  - `media.go`, `media_test.go`: Server-side image validation (`image/jpeg`, `image/png`, `image/webp` magic bytes + extension/Content-Type alignment, max `3 MiB`, max `6000x6000` dimensions, `width`/`height` extraction), video validation (`video/mp4`, `video/webm`, `video/quicktime` magic bytes + extension/Content-Type alignment, hard server cap `5242880` bytes / 5 MB), `MediaService.PresignUpload` (direct PUT upload URL generation + size/MIME validation), pre-uploaded `*_object_key` validation helpers, UUIDv4 & structured project key generation (`projects/{project_id}/{cover|video|gallery}/{uuid}{ext}`), and orphan cleanup helper.
-  - `profile_service.go`, `advantage_service.go`, `gear_service.go`, `photography_service.go`, `workflow_service.go`, `content_service_test.go`: Stage 3 domain logic supporting multipart uploads & pre-uploaded `*_object_key`, short-lived presigned GET URL generation on reads, and orphan/old object cleanup on update/delete/failure.
+  - `media.go`, `media_test.go`: Server-side image validation (`image/jpeg`, `image/png`, `image/webp` magic bytes + extension/Content-Type alignment, max `3 MiB`, max `6000x6000` dimensions, `width`/`height` extraction), video validation (`video/mp4`, `video/webm`, `video/quicktime` magic bytes + extension/Content-Type alignment, hard server cap `5242880` bytes / 5 MB), `MediaService.PresignUpload` (direct PUT upload URL generation + size/MIME validation for `profile`, `gear`, `gear_item`, `project_cover`, `project_gallery`, `project_video`), pre-uploaded `*_object_key` validation helpers, UUIDv4 & structured key generation (`projects/{project_id}/{cover|video|gallery}/{uuid}{ext}`, `gears/{gear_id}/items/{uuid}{ext}`), and orphan cleanup helper.
+  - `profile_service.go`, `advantage_service.go`, `gear_service.go`, `photography_service.go`, `workflow_service.go`, `content_service_test.go`: Stage 3 domain logic (`GearService` refactored to 1-to-many parent `gears` categories + nested `gear_items` with presigned `image_url`), supporting multipart uploads & pre-uploaded `*_object_key`, short-lived presigned GET URL generation on reads, and orphan/old/cascade object cleanup on update/delete/failure.
   - `project_service.go`, `project_service_test.go`: Stage 4 & Stage 5 project domain logic (`PublicProjectCardResponse` omitting video/gallery for public home, `Slugify`, auto-unique slug generation, max 1 video <= 5 MB per project via multipart or pre-uploaded `video_object_key`, default `has_watermark=true`, multi-image gallery batch upload via multipart or `image_object_key`, presigned URL generation, rollback on DB failure, and cascade cleanup).
   - `share_link_service.go`, `share_link_service_test.go`: Stage 5 client share token generation (`crypto/rand` 32 bytes), link active/expiry validation, per-IP `status` (`allowed`/`blocked`) and per-IP `expires_at` enforcement, `strict`/`monitor` IP policy, access audit logging, `has_multi_ip_warning` detection (`unique_ip_count > 1`), presigned full project video + gallery delivery, and admin management including `OptionalTime` null clearing on per-IP expiry.
 - `internal/repository/`:
@@ -43,7 +43,7 @@
   - `auth_repository.go`: Parameterized queries for `admin_users`.
   - `profile_repository.go`: Single-row `personal_information` get & upsert (`id = TRUE`, `ON CONFLICT (id) DO UPDATE`).
   - `advantage_repository.go`: Paginated CRUD & transactional reorder for `advantages`.
-  - `gear_repository.go`: Paginated CRUD & `DELETE ... RETURNING image_object_key` for `gears`.
+  - `gear_repository.go`: Parameterized CRUD for parent `gears` categories and child `gear_items` (`ListItemsByGearIDs` batch lookup, transactional `DeleteWithMediaKeys` returning all child `image_object_key` before `ON DELETE CASCADE`, `CreateItem`, `UpdateItem`, `DeleteItem`).
   - `service_repository.go`: Paginated CRUD for `services`.
   - `workflow_repository.go`: Paginated CRUD ordered by `step_number` for `workflows`.
   - `project_repository.go`: Parameterized CRUD for `projects` and `project_images` (filtered/paginated listing, `ListPublishedByIDs`, `ListImagesByProjectIDs`, `GetBySlug`, `GetByID`, `SlugExists`, transactional `DeleteWithMediaKeys`, `pgx.Batch` `BatchCreateImages`, `UpdateImage`, `DeleteImage`).
@@ -52,6 +52,7 @@
   - `doc.go`, `neon.go`, `neon_test.go`: `ObjectStore` interface and `NeonClient` (`UsePathStyle: true`, SigV4, strict relative `objectKey` validation, presigned GET & PUT URLs, bounded timeouts) for `bucket-portfolio-brian-chandra`.
 - `.agents/skills/references/schema.sql`: PostgreSQL schema reference including `client_share_links`, `client_share_ip_rules`, and `client_share_access_logs`.
 - `.env.example` & `.gitignore`: Environment template and ignore rules.
+- `API_CONTRACT.md`: AI-readable backend HTTP API contract, TypeScript DTOs, route inventory, presigned upload guide, and frontend audit checklist.
 - `.agents/docs/ARCHITECTURE.md` & `.agents/docs/AI_WORKLOG.md`: Architecture reference and chronological AI change log.
 
 ## Registered HTTP Routes
@@ -60,7 +61,7 @@
 - `POST /api/auth/login` (rate-limited)
 - `GET /api/public/profile`
 - `GET /api/public/advantages` (`is_active = true`, ordered by `sort_order`)
-- `GET /api/public/gears` (`is_active = true`, with presigned `image_url`)
+- `GET /api/public/gears` (`is_active = true`, nested active `items[]` with presigned `image_url`)
 - `GET /api/public/services` (`is_active = true`, ordered by `sort_order`)
 - `GET /api/public/workflows` (ordered by `step_number`)
 - `GET /api/public/projects` (`is_published = true`, supports `page`, `limit`, `offset`, `featured=true|false`, presigned `cover_image_url` only — omits `video_url` and `images`)
@@ -74,7 +75,7 @@
 - `POST /api/admin/media/presign-upload` (generate short-lived presigned PUT URL & `object_key`)
 - `PUT /api/admin/profile` (`application/json` incl. `profile_image_object_key` or `multipart/form-data`)
 - `GET /api/admin/advantages`, `POST /api/admin/advantages`, `PATCH /api/admin/advantages/reorder`, `PUT /api/admin/advantages/{id}`, `DELETE /api/admin/advantages/{id}`
-- `GET /api/admin/gears`, `POST /api/admin/gears` (`multipart/form-data` or JSON `image_object_key`), `PUT /api/admin/gears/{id}`, `DELETE /api/admin/gears/{id}`
+- `GET /api/admin/gears`, `GET /api/admin/gears/{id}`, `POST /api/admin/gears`, `PUT /api/admin/gears/{id}`, `DELETE /api/admin/gears/{id}`, `POST /api/admin/gears/{id}/items`, `PUT /api/admin/gears/{id}/items/{itemId}`, `DELETE /api/admin/gears/{id}/items/{itemId}` (`multipart/form-data` or JSON `image_object_key`)
 - `GET /api/admin/services`, `POST /api/admin/services`, `PUT /api/admin/services/{id}`, `DELETE /api/admin/services/{id}`
 - `GET /api/admin/workflows`, `POST /api/admin/workflows`, `PUT /api/admin/workflows/{id}`, `DELETE /api/admin/workflows/{id}`
 - `GET /api/admin/projects`, `GET /api/admin/projects/{id}`, `POST /api/admin/projects`, `PUT /api/admin/projects/{id}`, `DELETE /api/admin/projects/{id}`

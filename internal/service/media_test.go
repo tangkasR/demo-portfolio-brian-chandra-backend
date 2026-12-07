@@ -419,6 +419,37 @@ func TestMediaServicePresignUpload(t *testing.T) {
 		}
 	})
 
+	t.Run("issues presigned PUT URL for gear_item image with gear_id <= 3 MB", func(t *testing.T) {
+		gearID := "22222222-2222-4222-8222-222222222222"
+		resp, err := svc.PresignUpload(context.Background(), service.PresignUploadInput{
+			Purpose:     "gear_item",
+			GearID:      &gearID,
+			ContentType: "image/webp",
+			SizeBytes:   1024 * 500,
+			Filename:    &gearFile,
+		})
+		if err != nil {
+			t.Fatalf("PresignUpload gear_item error: %v", err)
+		}
+		if !strings.HasPrefix(resp.ObjectKey, "gears/"+gearID+"/items/") || !strings.HasSuffix(resp.ObjectKey, ".webp") {
+			t.Errorf("unexpected gear_item object_key: %q", resp.ObjectKey)
+		}
+		if resp.MaxSizeBytes != service.MaxImageSizeBytes {
+			t.Errorf("MaxSizeBytes = %d, want %d", resp.MaxSizeBytes, service.MaxImageSizeBytes)
+		}
+
+		badGearID := "not-a-uuid"
+		var valErr service.ValidationError
+		if _, err := svc.PresignUpload(context.Background(), service.PresignUploadInput{
+			Purpose:     "gear_item",
+			GearID:      &badGearID,
+			ContentType: "image/webp",
+			SizeBytes:   1024,
+		}); !errors.As(err, &valErr) {
+			t.Fatalf("expected ValidationError for invalid gear_id, got %v", err)
+		}
+	})
+
 	t.Run("rejects video > 5 MB", func(t *testing.T) {
 		_, err := svc.PresignUpload(context.Background(), service.PresignUploadInput{
 			Purpose:     "project_video",
