@@ -287,10 +287,12 @@ func TestProfileServiceLifecycleAndCleanup(t *testing.T) {
 
 	// Replace image deletes old object and signs new one.
 	pngBytes := encodeTestPNG(t, 100, 90)
+	taglineAdmin := "  Senior Studio Photographer  "
 	resp, err := svc.Upsert(context.Background(), service.UpsertProfileInput{
-		FullName: "Brian Chandra",
-		Bio:      "Updated bio",
-		Email:    "brian@example.com",
+		FullName:     "Brian Chandra",
+		TaglineAdmin: &taglineAdmin,
+		Bio:          "Updated bio",
+		Email:        "brian@example.com",
 		Image: &service.ImageUpload{
 			Reader:      bytes.NewReader(pngBytes),
 			Filename:    "avatar.png",
@@ -299,6 +301,9 @@ func TestProfileServiceLifecycleAndCleanup(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Upsert() error: %v", err)
+	}
+	if resp.TaglineAdmin == nil || *resp.TaglineAdmin != "Senior Studio Photographer" {
+		t.Errorf("expected trimmed TaglineAdmin, got %v", resp.TaglineAdmin)
 	}
 	if resp.ProfileImageURL == nil || !strings.Contains(*resp.ProfileImageURL, "X-Amz-Signature") {
 		t.Errorf("expected presigned ProfileImageURL, got %v", resp.ProfileImageURL)

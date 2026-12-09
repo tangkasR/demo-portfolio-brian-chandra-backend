@@ -6,6 +6,7 @@ CREATE TABLE personal_information (
     brand_name VARCHAR(100) NOT NULL DEFAULT 'Brian',
     full_name VARCHAR(150) NOT NULL,
     tagline VARCHAR(255),
+    tagline_admin VARCHAR(255),
     bio TEXT NOT NULL,
     profile_image_object_key TEXT,
     profile_image_width INT,

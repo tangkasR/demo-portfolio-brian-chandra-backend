@@ -149,17 +149,21 @@ func TestProfileHandlerJSONAndMultipart(t *testing.T) {
 
 	// PUT JSON
 	recJSON := httptest.NewRecorder()
-	reqJSON := httptest.NewRequest(http.MethodPut, "/api/admin/profile", strings.NewReader(`{"full_name":"Brian Chandra","bio":"Bio","email":"brian@example.com"}`))
+	reqJSON := httptest.NewRequest(http.MethodPut, "/api/admin/profile", strings.NewReader(`{"full_name":"Brian Chandra","tagline_admin":"Studio Lead","bio":"Bio","email":"brian@example.com"}`))
 	reqJSON.Header.Set("Content-Type", "application/json")
 	h.UpsertAdmin(recJSON, reqJSON)
 	if recJSON.Code != http.StatusOK {
 		t.Fatalf("UpsertAdmin JSON status = %d, want 200", recJSON.Code)
+	}
+	if svc.lastInput.TaglineAdmin == nil || *svc.lastInput.TaglineAdmin != "Studio Lead" {
+		t.Errorf("expected parsed TaglineAdmin from JSON, got %v", svc.lastInput.TaglineAdmin)
 	}
 
 	// PUT multipart with file
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	_ = writer.WriteField("full_name", "Brian Chandra")
+	_ = writer.WriteField("tagline_admin", "Studio Lead MP")
 	_ = writer.WriteField("bio", "Bio")
 	_ = writer.WriteField("email", "brian@example.com")
 	part, err := writer.CreateFormFile("profile_image", "avatar.png")
@@ -178,6 +182,9 @@ func TestProfileHandlerJSONAndMultipart(t *testing.T) {
 	}
 	if svc.lastInput.Image == nil {
 		t.Error("expected parsed ImageUpload from multipart request")
+	}
+	if svc.lastInput.TaglineAdmin == nil || *svc.lastInput.TaglineAdmin != "Studio Lead MP" {
+		t.Errorf("expected parsed TaglineAdmin from multipart, got %v", svc.lastInput.TaglineAdmin)
 	}
 }
 

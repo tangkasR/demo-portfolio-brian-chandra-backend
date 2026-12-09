@@ -15,6 +15,7 @@ type PersonalInformation struct {
 	BrandName             string
 	FullName              string
 	Tagline               *string
+	TaglineAdmin          *string
 	Bio                   string
 	ProfileImageObjectKey *string
 	ProfileImageWidth     *int
@@ -44,6 +45,7 @@ func scanPersonalInformation(scanner interface{ Scan(dest ...any) error }) (Pers
 		&info.BrandName,
 		&info.FullName,
 		&info.Tagline,
+		&info.TaglineAdmin,
 		&info.Bio,
 		&info.ProfileImageObjectKey,
 		&info.ProfileImageWidth,
@@ -62,7 +64,7 @@ func scanPersonalInformation(scanner interface{ Scan(dest ...any) error }) (Pers
 // Get retrieves the single-row personal_information record.
 func (r *ProfileRepository) Get(ctx context.Context) (PersonalInformation, error) {
 	const query = `
-		SELECT brand_name, full_name, tagline, bio,
+		SELECT brand_name, full_name, tagline, tagline_admin, bio,
 		       profile_image_object_key, profile_image_width, profile_image_height,
 		       email, phone_whatsapp, city, instagram_url, youtube_url, tiktok_url, updated_at
 		FROM personal_information
@@ -84,15 +86,16 @@ func (r *ProfileRepository) Get(ctx context.Context) (PersonalInformation, error
 func (r *ProfileRepository) Upsert(ctx context.Context, info PersonalInformation) (PersonalInformation, error) {
 	const query = `
 		INSERT INTO personal_information (
-			id, brand_name, full_name, tagline, bio,
+			id, brand_name, full_name, tagline, tagline_admin, bio,
 			profile_image_object_key, profile_image_width, profile_image_height,
 			email, phone_whatsapp, city, instagram_url, youtube_url, tiktok_url
 		)
-		VALUES (TRUE, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		VALUES (TRUE, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		ON CONFLICT (id) DO UPDATE SET
 			brand_name = EXCLUDED.brand_name,
 			full_name = EXCLUDED.full_name,
 			tagline = EXCLUDED.tagline,
+			tagline_admin = EXCLUDED.tagline_admin,
 			bio = EXCLUDED.bio,
 			profile_image_object_key = EXCLUDED.profile_image_object_key,
 			profile_image_width = EXCLUDED.profile_image_width,
@@ -103,7 +106,7 @@ func (r *ProfileRepository) Upsert(ctx context.Context, info PersonalInformation
 			instagram_url = EXCLUDED.instagram_url,
 			youtube_url = EXCLUDED.youtube_url,
 			tiktok_url = EXCLUDED.tiktok_url
-		RETURNING brand_name, full_name, tagline, bio,
+		RETURNING brand_name, full_name, tagline, tagline_admin, bio,
 		          profile_image_object_key, profile_image_width, profile_image_height,
 		          email, phone_whatsapp, city, instagram_url, youtube_url, tiktok_url, updated_at
 	`
@@ -114,6 +117,7 @@ func (r *ProfileRepository) Upsert(ctx context.Context, info PersonalInformation
 		info.BrandName,
 		info.FullName,
 		info.Tagline,
+		info.TaglineAdmin,
 		info.Bio,
 		info.ProfileImageObjectKey,
 		info.ProfileImageWidth,

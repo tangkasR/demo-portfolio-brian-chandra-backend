@@ -416,3 +416,22 @@ Format tiap entri baru:
   - `go vet ./...`: lolos (exit code 0).
   - `go test -count=1 ./...`: seluruh package (`internal/config`, `internal/handler`, `internal/middleware`, `internal/service`, `internal/storage`) lolos (`PASS`, exit code 0).
   - `go build ./...`: lolos (exit code 0).
+
+---
+
+## [Profile Tagline Admin] - Penambahan Field `tagline_admin` pada `personal_information`
+- **Tanggal & Waktu:** 2026-12-09 19:11 WIB
+- **Ringkasan Perubahan:** Menambahkan kolom opsional `tagline_admin VARCHAR(255)` tepat setelah `tagline` pada domain profil (`personal_information`): schema referensi, repository `PersonalInformation`, DTO `ProfileResponse` & `UpsertProfileInput`, handler JSON/multipart `ProfileHandler`, serta unit test terkait.
+- **File Dibuat / Diubah:**
+  - `.agents/skills/references/schema.sql` (diperbarui: tambah kolom `tagline_admin` setelah `tagline`)
+  - `internal/repository/profile_repository.go` (diperbarui: `Get`, `Upsert`, `scanPersonalInformation` sertakan `tagline_admin`)
+  - `internal/service/profile_service.go` (diperbarui: validasi opsional maks 255 karakter + mapping `tagline_admin`)
+  - `internal/handler/profile_handler.go` (diperbarui: terima `tagline_admin` pada JSON maupun `multipart/form-data`)
+  - `internal/service/content_service_test.go`, `internal/handler/content_handler_test.go`, `.agents/docs/AI_WORKLOG.md` (diperbarui)
+- **Keamanan, Skalabilitas & Dampak DB/Storage:**
+  - Query SQL tetap memakai placeholder berparameter `pgxpool` (`$1..$14`), panjang string divalidasi `<= 255` karakter, dan tidak ada field sensitif tambahan.
+- **Verifikasi:**
+  - `gofmt -l .`: bersih.
+  - `go vet ./...`: lolos (exit code 0).
+  - `go test -count=1 ./...`: seluruh package lolos (`PASS`, exit code 0).
+  - `go build ./...`: lolos (exit code 0).

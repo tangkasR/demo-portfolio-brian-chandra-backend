@@ -25,6 +25,7 @@ type ProfileResponse struct {
 	BrandName          string    `json:"brand_name"`
 	FullName           string    `json:"full_name"`
 	Tagline            *string   `json:"tagline"`
+	TaglineAdmin       *string   `json:"tagline_admin"`
 	Bio                string    `json:"bio"`
 	ProfileImageURL    *string   `json:"profile_image_url"`
 	ProfileImageWidth  *int      `json:"profile_image_width"`
@@ -43,6 +44,7 @@ type UpsertProfileInput struct {
 	BrandName             string
 	FullName              string
 	Tagline               *string
+	TaglineAdmin          *string
 	Bio                   string
 	Email                 string
 	PhoneWhatsApp         *string
@@ -195,6 +197,7 @@ func (s *ProfileService) toResponse(ctx context.Context, info repository.Persona
 		BrandName:          info.BrandName,
 		FullName:           info.FullName,
 		Tagline:            info.Tagline,
+		TaglineAdmin:       info.TaglineAdmin,
 		Bio:                info.Bio,
 		ProfileImageURL:    signedURL,
 		ProfileImageWidth:  info.ProfileImageWidth,
@@ -240,6 +243,10 @@ func buildValidatedProfileRecord(input UpsertProfileInput) (repository.PersonalI
 	if err != nil {
 		return repository.PersonalInformation{}, err
 	}
+	taglineAdmin, err := normalizeOptionalString(input.TaglineAdmin, 255, "tagline_admin")
+	if err != nil {
+		return repository.PersonalInformation{}, err
+	}
 	phoneWhatsApp, err := normalizeOptionalString(input.PhoneWhatsApp, 30, "phone_whatsapp")
 	if err != nil {
 		return repository.PersonalInformation{}, err
@@ -265,6 +272,7 @@ func buildValidatedProfileRecord(input UpsertProfileInput) (repository.PersonalI
 		BrandName:     brandName,
 		FullName:      fullName,
 		Tagline:       tagline,
+		TaglineAdmin:  taglineAdmin,
 		Bio:           bio,
 		Email:         email,
 		PhoneWhatsApp: phoneWhatsApp,

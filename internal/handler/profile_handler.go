@@ -25,6 +25,7 @@ type upsertProfileJSONRequest struct {
 	BrandName             string  `json:"brand_name"`
 	FullName              string  `json:"full_name"`
 	Tagline               *string `json:"tagline"`
+	TaglineAdmin          *string `json:"tagline_admin"`
 	Bio                   string  `json:"bio"`
 	Email                 string  `json:"email"`
 	PhoneWhatsApp         *string `json:"phone_whatsapp"`
@@ -104,6 +105,7 @@ func (h *ProfileHandler) UpsertAdmin(w http.ResponseWriter, r *http.Request) {
 			BrandName:          r.FormValue("brand_name"),
 			FullName:           r.FormValue("full_name"),
 			Tagline:            optionalFormString(r, "tagline"),
+			TaglineAdmin:       optionalFormString(r, "tagline_admin"),
 			Bio:                r.FormValue("bio"),
 			Email:              r.FormValue("email"),
 			PhoneWhatsApp:      optionalFormString(r, "phone_whatsapp"),
@@ -123,6 +125,7 @@ func (h *ProfileHandler) UpsertAdmin(w http.ResponseWriter, r *http.Request) {
 			BrandName:             req.BrandName,
 			FullName:              req.FullName,
 			Tagline:               req.Tagline,
+			TaglineAdmin:          req.TaglineAdmin,
 			Bio:                   req.Bio,
 			Email:                 req.Email,
 			PhoneWhatsApp:         req.PhoneWhatsApp,
