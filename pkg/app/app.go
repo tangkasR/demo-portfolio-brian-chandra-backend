@@ -59,6 +59,14 @@ func GetShared() (*App, error) {
 	return sharedApp, sharedErr
 }
 
+func requirePerm(code string, h http.HandlerFunc) http.Handler {
+	return middleware.RequirePermission(code)(h)
+}
+
+func requireAnyPerm(h http.HandlerFunc, codes ...string) http.Handler {
+	return middleware.RequireAnyPermission(codes...)(h)
+}
+
 // New initializes configuration, Neon Postgres pool, private Neon Object Storage client,
 // repositories, domain services, HTTP handlers, and middleware.
 func New(ctx context.Context, logger *slog.Logger) (*App, error) {
@@ -96,6 +104,9 @@ func New(ctx context.Context, logger *slog.Logger) (*App, error) {
 	logger.InfoContext(ctx, "storage client initialized", "bucket", storageClient.BucketName())
 
 	authRepo := repository.NewAuthRepository(pool)
+	rbacRepo := repository.NewRBACRepository(pool)
+	menuRepo := repository.NewMenuRepository(pool)
+	overviewRepo := repository.NewOverviewRepository(pool)
 	profileRepo := repository.NewProfileRepository(pool)
 	advantageRepo := repository.NewAdvantageRepository(pool)
 	gearRepo := repository.NewGearRepository(pool)
@@ -108,6 +119,21 @@ func New(ctx context.Context, logger *slog.Logger) (*App, error) {
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("initialize auth service: %w", err)
+	}
+	rbacService, err := service.NewRBACService(rbacRepo, logger)
+	if err != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("initialize rbac service: %w", err)
+	}
+	menuService, err := service.NewMenuService(menuRepo, rbacRepo, logger)
+	if err != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("initialize menu service: %w", err)
+	}
+	overviewService, err := service.NewOverviewService(overviewRepo)
+	if err != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("initialize overview service: %w", err)
 	}
 	mediaService, err := service.NewMediaService(storageClient, cfg.Storage.SignedURLTTL)
 	if err != nil {
@@ -151,7 +177,10 @@ func New(ctx context.Context, logger *slog.Logger) (*App, error) {
 	}
 
 	healthHandler := handler.NewHealthHandler(pool, logger, cfg.Database.ConnectTimeout)
-	authHandler := handler.NewAuthHandler(authService, logger)
+	authHandler := handler.NewAuthHandler(authService, menuService, logger)
+	rbacHandler := handler.NewRBACHandler(rbacService, logger)
+	menuHandler := handler.NewMenuHandler(menuService, logger)
+	overviewHandler := handler.NewOverviewHandler(overviewService, logger)
 	mediaHandler := handler.NewMediaHandler(mediaService, logger)
 	profileHandler := handler.NewProfileHandler(profileService, logger)
 	advantageHandler := handler.NewAdvantageHandler(advantageService, logger)
@@ -165,6 +194,7 @@ func New(ctx context.Context, logger *slog.Logger) (*App, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", healthHandler.Check)
 	mux.Handle("POST /api/auth/login", loginLimiter.Middleware(http.HandlerFunc(authHandler.Login)))
+	mux.Handle("POST /api/auth/logout", middleware.RequireAdminAuth(authService, logger)(http.HandlerFunc(authHandler.Logout)))
 
 	// Public portfolio endpoints (strictly no video URLs or project_images)
 	mux.HandleFunc("GET /api/public/profile", profileHandler.GetPublic)
@@ -178,52 +208,80 @@ func New(ctx context.Context, logger *slog.Logger) (*App, error) {
 	mux.HandleFunc("GET /api/share/{token}", shareLinkHandler.GetSharedPortfolio)
 	mux.HandleFunc("GET /api/share/{token}/projects/{slug}", shareLinkHandler.GetSharedProjectBySlug)
 
-	// Protected CMS admin endpoints
+	// Protected CMS admin endpoints (authenticated active session + granular RBAC permissions)
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("GET /api/admin/me", authHandler.Me)
+	adminMux.HandleFunc("GET /api/admin/navigation", menuHandler.GetNavigation)
+	adminMux.Handle("GET /api/admin/overview", requirePerm("dashboard:read", overviewHandler.GetOverview))
 	adminMux.HandleFunc("POST /api/admin/media/presign-upload", mediaHandler.PresignUploadAdmin)
-	adminMux.HandleFunc("PUT /api/admin/profile", profileHandler.UpsertAdmin)
 
-	adminMux.HandleFunc("GET /api/admin/advantages", advantageHandler.ListAdmin)
-	adminMux.HandleFunc("POST /api/admin/advantages", advantageHandler.CreateAdmin)
-	adminMux.HandleFunc("PATCH /api/admin/advantages/reorder", advantageHandler.ReorderAdmin)
-	adminMux.HandleFunc("PUT /api/admin/advantages/{id}", advantageHandler.UpdateAdmin)
-	adminMux.HandleFunc("DELETE /api/admin/advantages/{id}", advantageHandler.DeleteAdmin)
+	adminMux.Handle("PUT /api/admin/profile", requirePerm("profile:update", profileHandler.UpsertAdmin))
 
-	adminMux.HandleFunc("GET /api/admin/gears", gearHandler.ListAdmin)
-	adminMux.HandleFunc("GET /api/admin/gears/{id}", gearHandler.GetAdminByID)
-	adminMux.HandleFunc("POST /api/admin/gears", gearHandler.CreateAdmin)
-	adminMux.HandleFunc("PUT /api/admin/gears/{id}", gearHandler.UpdateAdmin)
-	adminMux.HandleFunc("DELETE /api/admin/gears/{id}", gearHandler.DeleteAdmin)
-	adminMux.HandleFunc("POST /api/admin/gears/{id}/items", gearHandler.CreateItemAdmin)
-	adminMux.HandleFunc("PUT /api/admin/gears/{id}/items/{itemId}", gearHandler.UpdateItemAdmin)
-	adminMux.HandleFunc("DELETE /api/admin/gears/{id}/items/{itemId}", gearHandler.DeleteItemAdmin)
+	adminMux.Handle("GET /api/admin/advantages", requirePerm("advantages:read", advantageHandler.ListAdmin))
+	adminMux.Handle("POST /api/admin/advantages", requirePerm("advantages:create", advantageHandler.CreateAdmin))
+	adminMux.Handle("PATCH /api/admin/advantages/reorder", requirePerm("advantages:update", advantageHandler.ReorderAdmin))
+	adminMux.Handle("PUT /api/admin/advantages/{id}", requirePerm("advantages:update", advantageHandler.UpdateAdmin))
+	adminMux.Handle("DELETE /api/admin/advantages/{id}", requirePerm("advantages:delete", advantageHandler.DeleteAdmin))
 
-	adminMux.HandleFunc("GET /api/admin/services", photographyHandler.ListAdmin)
-	adminMux.HandleFunc("POST /api/admin/services", photographyHandler.CreateAdmin)
-	adminMux.HandleFunc("PUT /api/admin/services/{id}", photographyHandler.UpdateAdmin)
-	adminMux.HandleFunc("DELETE /api/admin/services/{id}", photographyHandler.DeleteAdmin)
+	adminMux.Handle("GET /api/admin/gears", requirePerm("gears:read", gearHandler.ListAdmin))
+	adminMux.Handle("GET /api/admin/gears/{id}", requirePerm("gears:read", gearHandler.GetAdminByID))
+	adminMux.Handle("POST /api/admin/gears", requirePerm("gears:create", gearHandler.CreateAdmin))
+	adminMux.Handle("PUT /api/admin/gears/{id}", requirePerm("gears:update", gearHandler.UpdateAdmin))
+	adminMux.Handle("DELETE /api/admin/gears/{id}", requirePerm("gears:delete", gearHandler.DeleteAdmin))
+	adminMux.Handle("POST /api/admin/gears/{id}/items", requireAnyPerm(gearHandler.CreateItemAdmin, "gears:create", "gears:update"))
+	adminMux.Handle("PUT /api/admin/gears/{id}/items/{itemId}", requirePerm("gears:update", gearHandler.UpdateItemAdmin))
+	adminMux.Handle("DELETE /api/admin/gears/{id}/items/{itemId}", requirePerm("gears:delete", gearHandler.DeleteItemAdmin))
 
-	adminMux.HandleFunc("GET /api/admin/workflows", workflowHandler.List)
-	adminMux.HandleFunc("POST /api/admin/workflows", workflowHandler.CreateAdmin)
-	adminMux.HandleFunc("PUT /api/admin/workflows/{id}", workflowHandler.UpdateAdmin)
-	adminMux.HandleFunc("DELETE /api/admin/workflows/{id}", workflowHandler.DeleteAdmin)
+	adminMux.Handle("GET /api/admin/services", requirePerm("services:read", photographyHandler.ListAdmin))
+	adminMux.Handle("POST /api/admin/services", requirePerm("services:create", photographyHandler.CreateAdmin))
+	adminMux.Handle("PUT /api/admin/services/{id}", requirePerm("services:update", photographyHandler.UpdateAdmin))
+	adminMux.Handle("DELETE /api/admin/services/{id}", requirePerm("services:delete", photographyHandler.DeleteAdmin))
 
-	adminMux.HandleFunc("GET /api/admin/projects", projectHandler.ListAdmin)
-	adminMux.HandleFunc("GET /api/admin/projects/{id}", projectHandler.GetAdminByID)
-	adminMux.HandleFunc("POST /api/admin/projects", projectHandler.CreateAdmin)
-	adminMux.HandleFunc("PUT /api/admin/projects/{id}", projectHandler.UpdateAdmin)
-	adminMux.HandleFunc("DELETE /api/admin/projects/{id}", projectHandler.DeleteAdmin)
-	adminMux.HandleFunc("POST /api/admin/projects/{id}/images", projectHandler.AddImagesAdmin)
-	adminMux.HandleFunc("PATCH /api/admin/projects/{id}/images/{imageId}", projectHandler.UpdateImageAdmin)
-	adminMux.HandleFunc("DELETE /api/admin/projects/{id}/images/{imageId}", projectHandler.DeleteImageAdmin)
+	adminMux.Handle("GET /api/admin/workflows", requirePerm("workflows:read", workflowHandler.List))
+	adminMux.Handle("POST /api/admin/workflows", requirePerm("workflows:create", workflowHandler.CreateAdmin))
+	adminMux.Handle("PUT /api/admin/workflows/{id}", requirePerm("workflows:update", workflowHandler.UpdateAdmin))
+	adminMux.Handle("DELETE /api/admin/workflows/{id}", requirePerm("workflows:delete", workflowHandler.DeleteAdmin))
 
-	adminMux.HandleFunc("POST /api/admin/share-links", shareLinkHandler.CreateAdmin)
-	adminMux.HandleFunc("GET /api/admin/share-links", shareLinkHandler.ListAdmin)
-	adminMux.HandleFunc("GET /api/admin/share-links/{id}", shareLinkHandler.GetDetailAdmin)
-	adminMux.HandleFunc("PATCH /api/admin/share-links/{id}", shareLinkHandler.UpdateAdmin)
-	adminMux.HandleFunc("DELETE /api/admin/share-links/{id}", shareLinkHandler.DeleteAdmin)
-	adminMux.HandleFunc("PATCH /api/admin/share-links/{id}/ips/{ipId}", shareLinkHandler.UpdateIPRuleAdmin)
+	adminMux.Handle("GET /api/admin/projects", requirePerm("projects:read", projectHandler.ListAdmin))
+	adminMux.Handle("GET /api/admin/projects/{id}", requirePerm("projects:read", projectHandler.GetAdminByID))
+	adminMux.Handle("POST /api/admin/projects", requirePerm("projects:create", projectHandler.CreateAdmin))
+	adminMux.Handle("PUT /api/admin/projects/{id}", requirePerm("projects:update", projectHandler.UpdateAdmin))
+	adminMux.Handle("DELETE /api/admin/projects/{id}", requirePerm("projects:delete", projectHandler.DeleteAdmin))
+	adminMux.Handle("POST /api/admin/projects/{id}/images", requirePerm("projects:update", projectHandler.AddImagesAdmin))
+	adminMux.Handle("PATCH /api/admin/projects/{id}/images/{imageId}", requirePerm("projects:update", projectHandler.UpdateImageAdmin))
+	adminMux.Handle("DELETE /api/admin/projects/{id}/images/{imageId}", requirePerm("projects:update", projectHandler.DeleteImageAdmin))
+
+	adminMux.Handle("POST /api/admin/share-links", requirePerm("share_links:create", shareLinkHandler.CreateAdmin))
+	adminMux.Handle("GET /api/admin/share-links", requirePerm("share_links:read", shareLinkHandler.ListAdmin))
+	adminMux.Handle("GET /api/admin/share-links/{id}", requirePerm("share_links:read", shareLinkHandler.GetDetailAdmin))
+	adminMux.Handle("PATCH /api/admin/share-links/{id}", requirePerm("share_links:update", shareLinkHandler.UpdateAdmin))
+	adminMux.Handle("DELETE /api/admin/share-links/{id}", requirePerm("share_links:delete", shareLinkHandler.DeleteAdmin))
+	adminMux.Handle("PATCH /api/admin/share-links/{id}/ips/{ipId}", requirePerm("share_links:update", shareLinkHandler.UpdateIPRuleAdmin))
+
+	// RBAC: Permissions, Roles & Admin Users
+	adminMux.Handle("GET /api/admin/permissions", requireAnyPerm(rbacHandler.ListPermissions, "roles:read", "menus:read"))
+	adminMux.Handle("GET /api/admin/roles", requireAnyPerm(rbacHandler.ListRoles, "roles:read", "users:read", "menus:read"))
+	adminMux.Handle("GET /api/admin/roles/{id}", requirePerm("roles:read", rbacHandler.GetRole))
+	adminMux.Handle("POST /api/admin/roles", requirePerm("roles:create", rbacHandler.CreateRole))
+	adminMux.Handle("PUT /api/admin/roles/{id}", requirePerm("roles:update", rbacHandler.UpdateRole))
+	adminMux.Handle("PUT /api/admin/roles/{id}/permissions", requirePerm("roles:update", rbacHandler.UpdateRolePermissions))
+	adminMux.Handle("DELETE /api/admin/roles/{id}", requirePerm("roles:delete", rbacHandler.DeleteRole))
+
+	adminMux.Handle("GET /api/admin/users", requirePerm("users:read", rbacHandler.ListUsers))
+	adminMux.Handle("GET /api/admin/users/{id}", requirePerm("users:read", rbacHandler.GetUser))
+	adminMux.Handle("POST /api/admin/users", requirePerm("users:create", rbacHandler.CreateUser))
+	adminMux.Handle("PUT /api/admin/users/{id}", requirePerm("users:update", rbacHandler.UpdateUser))
+	adminMux.Handle("PATCH /api/admin/users/{id}/password", requirePerm("users:update", rbacHandler.ResetUserPassword))
+	adminMux.Handle("DELETE /api/admin/users/{id}", requirePerm("users:delete", rbacHandler.DeleteUser))
+
+	// Flexible Admin Menu Configuration
+	adminMux.Handle("GET /api/admin/menus", requirePerm("menus:read", menuHandler.ListMenus))
+	adminMux.Handle("GET /api/admin/menus/{id}", requirePerm("menus:read", menuHandler.GetMenu))
+	adminMux.Handle("POST /api/admin/menus", requirePerm("menus:create", menuHandler.CreateMenu))
+	adminMux.Handle("PUT /api/admin/menus/{id}", requirePerm("menus:update", menuHandler.UpdateMenu))
+	adminMux.Handle("PATCH /api/admin/menus/reorder", requirePerm("menus:update", menuHandler.ReorderMenus))
+	adminMux.Handle("DELETE /api/admin/menus/{id}", requirePerm("menus:delete", menuHandler.DeleteMenu))
+	adminMux.Handle("POST /api/admin/menus/reset-defaults", requirePerm("menus:update", menuHandler.ResetDefaults))
 
 	mux.Handle("/api/admin/", middleware.RequireAdminAuth(authService, logger)(adminMux))
 

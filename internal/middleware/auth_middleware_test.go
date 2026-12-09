@@ -1,6 +1,7 @@
 package middleware_test
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -15,70 +16,77 @@ import (
 	"portfolio-brian-backend/internal/service"
 )
 
-type stubTokenValidator struct {
-	claims service.TokenClaims
-	err    error
+type stubSessionAuthenticator struct {
+	authCtx service.AuthContext
+	err     error
 }
 
-func (s stubTokenValidator) ValidateToken(token string) (service.TokenClaims, error) {
+func (s stubSessionAuthenticator) AuthenticateToken(ctx context.Context, token string) (service.AuthContext, error) {
 	if s.err != nil {
-		return service.TokenClaims{}, s.err
+		return service.AuthContext{}, s.err
 	}
-	return s.claims, nil
+	return s.authCtx, nil
 }
 
 func TestRequireAdminAuth(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	expectedAdminID := "11111111-1111-1111-1111-111111111111"
+	validCtx := service.AuthContext{
+		UserID:   expectedAdminID,
+		Username: "brian",
+		PermissionSet: map[string]struct{}{
+			"projects:read": {},
+		},
+	}
 
 	tests := []struct {
 		name       string
-		validator  middleware.TokenValidator
+		auth       middleware.SessionAuthenticator
 		authHeader string
 		wantStatus int
 		wantAdmin  string
 	}{
 		{
-			name:       "valid bearer token attaches admin_id",
-			validator:  stubTokenValidator{claims: service.TokenClaims{AdminID: expectedAdminID, Username: "brian"}},
+			name:       "valid bearer token attaches admin auth context",
+			auth:       stubSessionAuthenticator{authCtx: validCtx},
 			authHeader: "Bearer valid.jwt.token",
 			wantStatus: http.StatusOK,
 			wantAdmin:  expectedAdminID,
 		},
 		{
 			name:       "case-insensitive bearer scheme accepted",
-			validator:  stubTokenValidator{claims: service.TokenClaims{AdminID: expectedAdminID, Username: "brian"}},
+			auth:       stubSessionAuthenticator{authCtx: validCtx},
 			authHeader: "bearer valid.jwt.token",
 			wantStatus: http.StatusOK,
 			wantAdmin:  expectedAdminID,
 		},
 		{
 			name:       "missing authorization header",
-			validator:  stubTokenValidator{claims: service.TokenClaims{AdminID: expectedAdminID}},
+			auth:       stubSessionAuthenticator{authCtx: validCtx},
 			authHeader: "",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "non-bearer scheme rejected",
-			validator:  stubTokenValidator{claims: service.TokenClaims{AdminID: expectedAdminID}},
+			auth:       stubSessionAuthenticator{authCtx: validCtx},
 			authHeader: "Basic dXNlcjpwYXNz",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "extra spaces in header rejected",
-			validator:  stubTokenValidator{claims: service.TokenClaims{AdminID: expectedAdminID}},
+			auth:       stubSessionAuthenticator{authCtx: validCtx},
 			authHeader: "Bearer token extra",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "oversized authorization header rejected",
-			validator:  stubTokenValidator{claims: service.TokenClaims{AdminID: expectedAdminID}},
+			auth:       stubSessionAuthenticator{authCtx: validCtx},
 			authHeader: "Bearer " + strings.Repeat("a", 8200),
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
-			name:       "invalid token rejected",
-			validator:  stubTokenValidator{err: errors.New("invalid token")},
+			name:       "revoked or invalid session rejected",
+			auth:       stubSessionAuthenticator{err: errors.New("revoked")},
 			authHeader: "Bearer bad.jwt.token",
 			wantStatus: http.StatusUnauthorized,
 		},
@@ -89,7 +97,7 @@ func TestRequireAdminAuth(t *testing.T) {
 			var gotAdminID string
 			var called bool
 
-			protected := middleware.RequireAdminAuth(tc.validator, logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			protected := middleware.RequireAdminAuth(tc.auth, logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				called = true
 				gotAdminID, _ = middleware.AdminIDFromContext(r.Context())
 				w.WriteHeader(http.StatusOK)
@@ -121,6 +129,68 @@ func TestRequireAdminAuth(t *testing.T) {
 	}
 }
 
+func TestRequirePermissionAndAnyPermission(t *testing.T) {
+	nextOK := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	editorCtx := service.AuthContext{
+		UserID:   "22222222-2222-4222-8222-222222222222",
+		Username: "editor",
+		PermissionSet: map[string]struct{}{
+			"projects:read":   {},
+			"projects:update": {},
+		},
+	}
+
+	superCtx := service.AuthContext{
+		UserID:       "11111111-1111-4111-8111-111111111111",
+		Username:     "brian",
+		IsSuperAdmin: true,
+	}
+
+	t.Run("missing auth context returns 401", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		middleware.RequirePermission("projects:read")(nextOK).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/admin/projects", nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("missing permission returns 403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/api/admin/projects/1", nil)
+		req = req.WithContext(middleware.WithAuthContext(req.Context(), editorCtx))
+		rec := httptest.NewRecorder()
+		middleware.RequirePermission("projects:delete")(nextOK).ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "forbidden") {
+			t.Errorf("expected forbidden error JSON, got %s", rec.Body.String())
+		}
+	})
+
+	t.Run("matching permission passes", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/admin/projects", nil)
+		req = req.WithContext(middleware.WithAuthContext(req.Context(), editorCtx))
+		rec := httptest.NewRecorder()
+		middleware.RequireAnyPermission("projects:create", "projects:update")(nextOK).ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+	})
+
+	t.Run("super admin bypasses all permission checks", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/api/admin/roles/1", nil)
+		req = req.WithContext(middleware.WithAuthContext(req.Context(), superCtx))
+		rec := httptest.NewRecorder()
+		middleware.RequirePermission("roles:delete")(nextOK).ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+	})
+}
+
 func TestLoginRateLimiter(t *testing.T) {
 	limiter := middleware.NewLoginRateLimiter(2, time.Minute)
 	handler := limiter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +207,6 @@ func TestLoginRateLimiter(t *testing.T) {
 		}
 	}
 
-	// 3rd attempt from same IP should be rate-limited
 	reqBlocked := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
 	reqBlocked.RemoteAddr = "203.0.113.10:12346"
 	recBlocked := httptest.NewRecorder()
@@ -150,7 +219,6 @@ func TestLoginRateLimiter(t *testing.T) {
 		t.Errorf("invalid Retry-After header: %q", recBlocked.Header().Get("Retry-After"))
 	}
 
-	// Separate IP remains allowed
 	reqOther := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
 	reqOther.RemoteAddr = "203.0.113.11:54321"
 	recOther := httptest.NewRecorder()

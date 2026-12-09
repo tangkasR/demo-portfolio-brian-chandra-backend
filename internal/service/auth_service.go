@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -50,37 +51,115 @@ var (
 type AdminUserRepository interface {
 	FindByUsername(ctx context.Context, username string) (repository.AdminUser, error)
 	FindByID(ctx context.Context, id string) (repository.AdminUser, error)
+	GetActiveRolesAndPermissions(ctx context.Context, userID string) ([]repository.RoleSummary, []string, error)
+	UpdateLastLoginAt(ctx context.Context, userID string, at time.Time) error
+	IncrementTokenVersion(ctx context.Context, userID string) error
+}
+
+// AdminRoleSummary represents a lightweight role summary embedded in auth & user responses.
+type AdminRoleSummary struct {
+	ID       string `json:"id"`
+	Code     string `json:"code"`
+	Name     string `json:"name"`
+	IsSystem bool   `json:"is_system"`
 }
 
 // AdminProfile represents sanitized admin information safe to return in HTTP responses.
 type AdminProfile struct {
-	ID        string    `json:"id"`
-	Username  string    `json:"username"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID           string             `json:"id"`
+	Username     string             `json:"username"`
+	FullName     *string            `json:"full_name"`
+	Email        *string            `json:"email"`
+	IsActive     bool               `json:"is_active"`
+	IsSuperAdmin bool               `json:"is_super_admin"`
+	Role         string             `json:"role"`
+	Roles        []AdminRoleSummary `json:"roles"`
+	LastLoginAt  *time.Time         `json:"last_login_at"`
+	CreatedAt    time.Time          `json:"created_at"`
+	UpdatedAt    time.Time          `json:"updated_at"`
 }
 
 // LoginResult is returned on successful admin authentication.
 type LoginResult struct {
-	AccessToken string       `json:"access_token"`
-	TokenType   string       `json:"token_type"`
-	ExpiresAt   time.Time    `json:"expires_at"`
-	Admin       AdminProfile `json:"admin"`
+	AccessToken string             `json:"access_token"`
+	TokenType   string             `json:"token_type"`
+	ExpiresAt   time.Time          `json:"expires_at"`
+	Admin       AdminProfile       `json:"admin"`
+	Roles       []AdminRoleSummary `json:"roles"`
+	Permissions []string           `json:"permissions"`
+}
+
+// AuthContext holds the verified session identity, active roles, and effective permission set for a request.
+type AuthContext struct {
+	UserID        string
+	Username      string
+	FullName      *string
+	IsSuperAdmin  bool
+	RoleIDs       []string
+	RoleCodes     []string
+	Roles         []AdminRoleSummary
+	PermissionSet map[string]struct{}
+	Permissions   []string
+}
+
+// HasPermission reports whether the authenticated actor holds code (or is effective super admin).
+func (c AuthContext) HasPermission(code string) bool {
+	if c.IsSuperAdmin {
+		return true
+	}
+	if len(c.PermissionSet) == 0 {
+		return false
+	}
+	_, ok := c.PermissionSet[code]
+	return ok
+}
+
+// HasAnyPermission reports whether the authenticated actor holds at least one of codes.
+func (c AuthContext) HasAnyPermission(codes ...string) bool {
+	if c.IsSuperAdmin {
+		return true
+	}
+	for _, code := range codes {
+		if c.HasPermission(code) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasRoleID reports whether the actor currently holds roleID.
+func (c AuthContext) HasRoleID(roleID string) bool {
+	for _, id := range c.RoleIDs {
+		if id == roleID {
+			return true
+		}
+	}
+	return false
+}
+
+// ActorDisplayName returns full_name when present, falling back to username.
+func (c AuthContext) ActorDisplayName() string {
+	if c.FullName != nil && strings.TrimSpace(*c.FullName) != "" {
+		return strings.TrimSpace(*c.FullName)
+	}
+	return c.Username
 }
 
 // TokenClaims holds verified claims extracted from a CMS admin JWT.
 type TokenClaims struct {
-	AdminID   string
-	Username  string
-	ExpiresAt time.Time
+	AdminID      string
+	Username     string
+	TokenVersion int
+	ExpiresAt    time.Time
 }
 
 type adminJWTClaims struct {
-	Username string `json:"username"`
+	Username     string `json:"username"`
+	TokenVersion int    `json:"tv"`
 	jwt.RegisteredClaims
 }
 
-// AuthService manages admin password verification, JWT issuance/validation, and profile retrieval.
+// AuthService manages admin password verification, JWT issuance/validation, session revocation, and profile retrieval.
 type AuthService struct {
 	repo      AdminUserRepository
 	jwtSecret []byte
@@ -150,7 +229,6 @@ func VerifyPassword(password, encodedHash string) (bool, error) {
 func verifyBcryptPassword(password, encodedHash string) (bool, error) {
 	normalized := encodedHash
 	if strings.HasPrefix(normalized, "$2y$") {
-		// Normalize PHP/generator $2y$ prefix so golang.org/x/crypto/bcrypt accepts it identically.
 		normalized = "$2b$" + normalized[4:]
 	}
 
@@ -201,17 +279,21 @@ func verifyArgon2idPassword(password, encodedHash string) (bool, error) {
 	return false, nil
 }
 
-// IssueToken signs an HS256 JWT for the authenticated admin user.
-func (s *AuthService) IssueToken(adminID, username string) (string, time.Time, error) {
+// IssueToken signs an HS256 JWT containing the admin identity and token_version for stateless revocation checks.
+func (s *AuthService) IssueToken(adminID, username string, tokenVersion int) (string, time.Time, error) {
 	if strings.TrimSpace(adminID) == "" || strings.TrimSpace(username) == "" {
 		return "", time.Time{}, errors.New("issue token: adminID and username are required")
+	}
+	if tokenVersion < 1 {
+		return "", time.Time{}, errors.New("issue token: tokenVersion must be positive")
 	}
 
 	now := time.Now().UTC()
 	expiresAt := now.Add(s.tokenTTL)
 
 	claims := adminJWTClaims{
-		Username: username,
+		Username:     username,
+		TokenVersion: tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   adminID,
 			Issuer:    jwtIssuer,
@@ -230,7 +312,7 @@ func (s *AuthService) IssueToken(adminID, username string) (string, time.Time, e
 	return signed, expiresAt, nil
 }
 
-// ValidateToken verifies the signature, HS256 algorithm, issuer, audience, and timestamps of a JWT.
+// ValidateToken verifies the signature, HS256 algorithm, issuer, audience, timestamps, and token_version claim of a JWT.
 func (s *AuthService) ValidateToken(tokenString string) (TokenClaims, error) {
 	if strings.TrimSpace(tokenString) == "" {
 		return TokenClaims{}, ErrInvalidToken
@@ -254,6 +336,7 @@ func (s *AuthService) ValidateToken(tokenString string) (TokenClaims, error) {
 	}
 
 	if strings.TrimSpace(parsedClaims.Subject) == "" ||
+		parsedClaims.TokenVersion < 1 ||
 		parsedClaims.ExpiresAt == nil ||
 		parsedClaims.IssuedAt == nil ||
 		!parsedClaims.ExpiresAt.After(parsedClaims.IssuedAt.Time) {
@@ -261,10 +344,44 @@ func (s *AuthService) ValidateToken(tokenString string) (TokenClaims, error) {
 	}
 
 	return TokenClaims{
-		AdminID:   parsedClaims.Subject,
-		Username:  parsedClaims.Username,
-		ExpiresAt: parsedClaims.ExpiresAt.Time,
+		AdminID:      parsedClaims.Subject,
+		Username:     parsedClaims.Username,
+		TokenVersion: parsedClaims.TokenVersion,
+		ExpiresAt:    parsedClaims.ExpiresAt.Time,
 	}, nil
+}
+
+// AuthenticateToken validates the JWT, checks DB user status (is_active + token_version),
+// and resolves the user's active roles and effective permissions for middleware authorization.
+func (s *AuthService) AuthenticateToken(ctx context.Context, tokenString string) (AuthContext, error) {
+	claims, err := s.ValidateToken(tokenString)
+	if err != nil {
+		return AuthContext{}, ErrSessionInvalid
+	}
+
+	cleanID := strings.TrimSpace(claims.AdminID)
+	if !isValidUUID(cleanID) {
+		return AuthContext{}, ErrSessionInvalid
+	}
+
+	admin, err := s.repo.FindByID(ctx, cleanID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return AuthContext{}, ErrSessionInvalid
+		}
+		return AuthContext{}, fmt.Errorf("load admin session user: %w", err)
+	}
+
+	if !admin.IsActive || admin.TokenVersion != claims.TokenVersion {
+		return AuthContext{}, ErrSessionInvalid
+	}
+
+	rawRoles, rawPerms, err := s.repo.GetActiveRolesAndPermissions(ctx, admin.ID)
+	if err != nil {
+		return AuthContext{}, fmt.Errorf("load admin session permissions: %w", err)
+	}
+
+	return buildAuthContext(admin, rawRoles, rawPerms), nil
 }
 
 // Login authenticates an admin user by username and password without leaking which field failed.
@@ -290,8 +407,29 @@ func (s *AuthService) Login(ctx context.Context, username, password string) (Log
 	if !ok {
 		return LoginResult{}, ErrInvalidCredentials
 	}
+	if !admin.IsActive {
+		return LoginResult{}, ErrAccountDisabled
+	}
 
-	token, expiresAt, err := s.IssueToken(admin.ID, admin.Username)
+	tv := admin.TokenVersion
+	if tv < 1 {
+		tv = 1
+	}
+
+	loginAt := time.Now().UTC()
+	if err := s.repo.UpdateLastLoginAt(ctx, admin.ID, loginAt); err != nil {
+		return LoginResult{}, fmt.Errorf("record admin login timestamp: %w", err)
+	}
+	admin.LastLoginAt = &loginAt
+
+	rawRoles, rawPerms, err := s.repo.GetActiveRolesAndPermissions(ctx, admin.ID)
+	if err != nil {
+		return LoginResult{}, fmt.Errorf("load admin roles on login: %w", err)
+	}
+
+	authCtx := buildAuthContext(admin, rawRoles, rawPerms)
+
+	token, expiresAt, err := s.IssueToken(admin.ID, admin.Username, tv)
 	if err != nil {
 		return LoginResult{}, fmt.Errorf("issue admin token: %w", err)
 	}
@@ -300,36 +438,129 @@ func (s *AuthService) Login(ctx context.Context, username, password string) (Log
 		AccessToken: token,
 		TokenType:   "Bearer",
 		ExpiresAt:   expiresAt,
-		Admin: AdminProfile{
-			ID:        admin.ID,
-			Username:  admin.Username,
-			CreatedAt: admin.CreatedAt,
-			UpdatedAt: admin.UpdatedAt,
-		},
+		Admin:       buildAdminProfile(admin, authCtx),
+		Roles:       authCtx.Roles,
+		Permissions: authCtx.Permissions,
 	}, nil
 }
 
-// GetProfile returns the sanitized profile of the authenticated admin user.
-func (s *AuthService) GetProfile(ctx context.Context, adminID string) (AdminProfile, error) {
+// Logout increments the user's token_version so all existing JWT tokens become invalid immediately.
+func (s *AuthService) Logout(ctx context.Context, adminID string) error {
 	cleanID := strings.TrimSpace(adminID)
 	if !isValidUUID(cleanID) {
-		return AdminProfile{}, ErrAdminNotFound
+		return ErrSessionInvalid
+	}
+	if err := s.repo.IncrementTokenVersion(ctx, cleanID); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return ErrSessionInvalid
+		}
+		return fmt.Errorf("logout admin user: %w", err)
+	}
+	return nil
+}
+
+// GetProfile returns the sanitized profile, roles, and effective permissions of the authenticated admin user.
+func (s *AuthService) GetProfile(ctx context.Context, adminID string) (AdminProfile, []AdminRoleSummary, []string, error) {
+	cleanID := strings.TrimSpace(adminID)
+	if !isValidUUID(cleanID) {
+		return AdminProfile{}, nil, nil, ErrAdminNotFound
 	}
 
 	admin, err := s.repo.FindByID(ctx, cleanID)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
-			return AdminProfile{}, ErrAdminNotFound
+			return AdminProfile{}, nil, nil, ErrAdminNotFound
 		}
-		return AdminProfile{}, fmt.Errorf("get admin profile: %w", err)
+		return AdminProfile{}, nil, nil, fmt.Errorf("get admin profile: %w", err)
+	}
+	if !admin.IsActive {
+		return AdminProfile{}, nil, nil, ErrSessionInvalid
 	}
 
+	rawRoles, rawPerms, err := s.repo.GetActiveRolesAndPermissions(ctx, admin.ID)
+	if err != nil {
+		return AdminProfile{}, nil, nil, fmt.Errorf("load admin roles and permissions: %w", err)
+	}
+
+	authCtx := buildAuthContext(admin, rawRoles, rawPerms)
+	return buildAdminProfile(admin, authCtx), authCtx.Roles, authCtx.Permissions, nil
+}
+
+func buildAuthContext(admin repository.AdminUser, rawRoles []repository.RoleSummary, rawPerms []string) AuthContext {
+	roles := make([]AdminRoleSummary, 0, len(rawRoles))
+	roleIDs := make([]string, 0, len(rawRoles))
+	roleCodes := make([]string, 0, len(rawRoles))
+	effectiveSuperAdmin := admin.IsSuperAdmin
+
+	for _, r := range rawRoles {
+		if r.Code == "super_admin" {
+			effectiveSuperAdmin = true
+		}
+		roles = append(roles, AdminRoleSummary{
+			ID:       r.ID,
+			Code:     r.Code,
+			Name:     r.Name,
+			IsSystem: r.IsSystem,
+		})
+		roleIDs = append(roleIDs, r.ID)
+		roleCodes = append(roleCodes, r.Code)
+	}
+
+	permSet := make(map[string]struct{}, len(rawPerms))
+	var perms []string
+	if effectiveSuperAdmin {
+		perms = []string{"*"}
+	} else {
+		perms = make([]string, 0, len(rawPerms))
+		for _, p := range rawPerms {
+			if p == "" {
+				continue
+			}
+			if _, exists := permSet[p]; !exists {
+				permSet[p] = struct{}{}
+				perms = append(perms, p)
+			}
+		}
+		sort.Strings(perms)
+	}
+
+	return AuthContext{
+		UserID:        admin.ID,
+		Username:      admin.Username,
+		FullName:      admin.FullName,
+		IsSuperAdmin:  effectiveSuperAdmin,
+		RoleIDs:       roleIDs,
+		RoleCodes:     roleCodes,
+		Roles:         roles,
+		PermissionSet: permSet,
+		Permissions:   perms,
+	}
+}
+
+func buildAdminProfile(admin repository.AdminUser, authCtx AuthContext) AdminProfile {
+	primaryRole := ""
+	if authCtx.IsSuperAdmin {
+		primaryRole = "super_admin"
+	} else if len(authCtx.RoleCodes) > 0 {
+		primaryRole = authCtx.RoleCodes[0]
+	}
+
+	rolesCopy := make([]AdminRoleSummary, len(authCtx.Roles))
+	copy(rolesCopy, authCtx.Roles)
+
 	return AdminProfile{
-		ID:        admin.ID,
-		Username:  admin.Username,
-		CreatedAt: admin.CreatedAt,
-		UpdatedAt: admin.UpdatedAt,
-	}, nil
+		ID:           admin.ID,
+		Username:     admin.Username,
+		FullName:     admin.FullName,
+		Email:        admin.Email,
+		IsActive:     admin.IsActive,
+		IsSuperAdmin: authCtx.IsSuperAdmin,
+		Role:         primaryRole,
+		Roles:        rolesCopy,
+		LastLoginAt:  admin.LastLoginAt,
+		CreatedAt:    admin.CreatedAt,
+		UpdatedAt:    admin.UpdatedAt,
+	}
 }
 
 func isValidUUID(s string) bool {

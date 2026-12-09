@@ -380,3 +380,39 @@ Format tiap entri baru:
   - `go vet ./...`: lolos (exit code 0).
   - `go test -v -count=1 ./...`: seluruh package (`internal/config`, `internal/handler`, `internal/middleware`, `internal/service`, `internal/storage`) lolos (`PASS`, exit code 0).
   - `go build ./...`: lolos (exit code 0).
+
+---
+
+## [Frontend API Contract] - `api_contract.md` untuk Deployment Vercel & Skema Gears Baru
+- **Tanggal & Waktu:** 2026-12-07 21:29 WIB
+- **Ringkasan Perubahan:** Membuat `api_contract.md` di root repository yang berorientasi AI-executable untuk workspace frontend (`"baca file api_contract.md dan jalankan perintahnya"`), menargetkan URL produksi `https://demo-portfolio-brian-chandra-backen.vercel.app` serta mencakup seluruh 48 route, kontrak TypeScript 1:1, perubahan breaking 1-to-many `gears` + `gear_items`, alur presigned upload 2-tahap (`<= 4.5 MB` Vercel payload limit), dan checklist audit frontend.
+- **File Dibuat / Diubah:**
+  - `api_contract.md` (dibuat di root)
+  - `.agents/docs/ARCHITECTURE.md`, `.agents/docs/AI_WORKLOG.md` (diperbarui)
+- **Keamanan, Skalabilitas & Dampak DB/Storage:**
+  - Hanya pembaruan dokumentasi kontrak API; tidak ada perubahan kode Go, SQL, maupun kredensial.
+- **Verifikasi:**
+  - Terverifikasi seluruh 48 route, TypeScript DTO, error code mapping, dan aturan media cocok 1:1 dengan implementasi Go commit `82fe598`.
+
+---
+
+## [Multi-User RBAC & Flexible Admin Menu] - Implementasi Penuh 71 Route, `token_version` & Migrasi Neon
+- **Tanggal & Waktu:** 2026-12-09 17:17 WIB
+- **Ringkasan Perubahan:** Mengimplementasikan sistem Multi-User RBAC (39 canonical permissions, M:N `roles` ↔ `permissions`, multi-role `admin_users` dengan `is_active`, `is_super_admin`, `token_version` stateless revocation, serta anti-lockout invariants) dan Flexible Admin Menu (`admin_menus` 2-level, label/ikon/visibilitas/urutan dinamis, `menu_roles` scoping, empty group pruning, anti-cycle reorder, dan `reset-defaults`), sehingga total endpoint backend bertambah dari 48 menjadi 71 route.
+- **File Dibuat / Diubah:**
+  - `migrations/001_rbac_and_menus.sql`, `.agents/skills/references/schema.sql` (dibuat/diperbarui: skema DDL & seed idempoten 39 permissions, 4 starter roles, bootstrap super admin, 8+4 default `admin_menus`)
+  - `internal/repository/auth_repository.go`, `internal/repository/rbac_repository.go`, `internal/repository/menu_repository.go`, `internal/repository/overview_repository.go` (dibuat/diperbarui)
+  - `internal/service/errors.go`, `internal/service/auth_service.go`, `internal/service/rbac_service.go`, `internal/service/menu_service.go`, `internal/service/overview_service.go` (dibuat/diperbarui)
+  - `internal/middleware/auth_middleware.go` (diperbarui: `SessionAuthenticator` + `RequirePermission` + `RequireAnyPermission`)
+  - `internal/handler/response.go`, `internal/handler/auth_handler.go`, `internal/handler/media_handler.go`, `internal/handler/rbac_handler.go`, `internal/handler/menu_handler.go`, `internal/handler/overview_handler.go`, `pkg/app/app.go` (dibuat/diperbarui: 71 route + dynamic permission check pada `presign-upload`)
+  - `internal/service/auth_service_test.go`, `internal/middleware/auth_middleware_test.go`, `internal/handler/auth_handler_test.go`, `internal/handler/media_handler_test.go`, `internal/service/rbac_service_test.go`, `internal/service/menu_service_test.go`, `internal/handler/rbac_menu_handler_test.go` (dibuat/diperbarui)
+  - `api_contract.md`, `.agents/docs/ARCHITECTURE.md`, `.agents/docs/AI_WORKLOG.md` (diperbarui ke 71 route)
+- **Keamanan, Skalabilitas & Dampak DB/Storage:**
+  - `RequireAdminAuth` memverifikasi signature JWT, `is_active = TRUE`, serta kesesuaian `tv == admin_users.token_version` di DB tanpa memerlukan Redis, dan `401` dipisahkan tegas dari `403`.
+  - Seluruh query tetap memakai placeholder berparameter `pgxpool` tanpa N+1 (`ANY($1::uuid[])`, batch role/permission insert, single-query overview), dengan `DisallowUnknownFields` pada seluruh endpoint JSON baru.
+  - Transaksi DB (`FOR UPDATE`) mencegah self-delete/deactivate, pencabutan role `super_admin` terakhir, modifikasi `super_admin` permissions, dan penghapusan role/menu sistem (`is_system = true`).
+- **Verifikasi:**
+  - `gofmt -l .`: bersih.
+  - `go vet ./...`: lolos (exit code 0).
+  - `go test -count=1 ./...`: seluruh package (`internal/config`, `internal/handler`, `internal/middleware`, `internal/service`, `internal/storage`) lolos (`PASS`, exit code 0).
+  - `go build ./...`: lolos (exit code 0).

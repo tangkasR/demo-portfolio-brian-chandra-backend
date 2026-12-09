@@ -18,12 +18,13 @@
   - `postgres.go`: Serverless-optimized `pgxpool` setup (`MinConns=0`, `MaxConns=2` default, `MaxConnLifetime=15m` with jitter, `MaxConnIdleTime=2m`, `HealthCheckPeriod=1m`, `ConnectTimeout=10s`, `pgx.QueryExecModeExec` for PgBouncer transaction-pooling compatibility) and startup `Ping`.
 - `internal/middleware/`:
   - `middleware.go`, `middleware_test.go`: `Chain`, `Recover`, `RequestLogger`, `SecurityHeaders`, `CORS`, and `Timeout`.
-  - `auth_middleware.go`, `auth_middleware_test.go`: `RequireAdminAuth` (`Authorization: Bearer <token>` -> `admin_id` in context), `LoginRateLimiter`, and `ExtractClientIP` (Vercel `X-Real-IP` first, then `X-Forwarded-For` first valid `net.ParseIP`, with `RemoteAddr` fallback).
+  - `auth_middleware.go`, `auth_middleware_test.go`: `RequireAdminAuth` (`SessionAuthenticator` verifying JWT signature + DB `is_active` + `token_version` -> `AuthContext` in context), `RequirePermission`, `RequireAnyPermission`, `LoginRateLimiter`, and `ExtractClientIP` (Vercel `X-Real-IP` first, then `X-Forwarded-For` first valid `net.ParseIP`, with `RemoteAddr` fallback).
 - `internal/handler/`:
   - `response.go`: Shared JSON response envelopes (`data`, `meta`, `error`), strict JSON decoding (`DisallowUnknownFields` + body limit), pagination (`page`/`limit`/`offset`), multipart helpers, and safe service error mapping (`400`, `403`, `404`, `409`, `413`, `415`, `500`).
   - `health.go`, `health_test.go`: `GET /health`.
-  - `auth_handler.go`, `auth_handler_test.go`: `POST /api/auth/login` and `GET /api/admin/me`.
-  - `media_handler.go`, `media_handler_test.go`: `POST /api/admin/media/presign-upload` for issuing direct-to-Neon presigned PUT URLs (bypassing Vercel's 4.5 MB payload limit).
+  - `auth_handler.go`, `auth_handler_test.go`: `POST /api/auth/login`, `POST /api/auth/logout` (bumps `token_version`), and `GET /api/admin/me` (returns `{ admin, roles, permissions, menus }`).
+  - `rbac_handler.go`, `menu_handler.go`, `overview_handler.go`, `rbac_menu_handler_test.go`: CMS RBAC management (`/api/admin/permissions`, `/api/admin/roles*`, `/api/admin/users*`), flexible menu tree & sidebar navigation (`/api/admin/navigation`, `/api/admin/menus*`), and permission-scoped dashboard metrics (`/api/admin/overview`).
+  - `media_handler.go`, `media_handler_test.go`: `POST /api/admin/media/presign-upload` with dynamic RBAC permission enforcement by `purpose`, issuing direct-to-Neon presigned PUT URLs (bypassing Vercel's 4.5 MB payload limit).
   - `profile_handler.go`: `GET /api/public/profile` and `PUT /api/admin/profile` (JSON incl. `profile_image_object_key` or `multipart/form-data` with optional image upload).
   - `advantage_handler.go`: Public and admin endpoints for `advantages`, including `PATCH /api/admin/advantages/reorder`.
   - `gear_handler.go`: Public and admin endpoints for parent `gears` categories (`POST`/`PUT` JSON) and child `gear_items` (`/api/admin/gears/{id}/items*` supporting `multipart/form-data` or `application/json` with `image_object_key`) with nested presigned URL responses.
@@ -33,14 +34,18 @@
   - `content_handler_test.go`: Unit tests for Stage 3 handlers.
 - `internal/service/`:
   - `doc.go`, `errors.go`: Shared `ErrNotFound`, `ErrConflict`, share/IP access errors (`ErrShareLinkInactive`, `ErrShareLinkExpired`, `ErrIPBlocked`, `ErrIPExpired`, `ErrStrictIPPolicy`), `ValidationError`, pagination, and input normalization helpers.
-  - `auth_service.go`, `auth_service_test.go`: Argon2id hashing, Argon2id + bcrypt (`$2a$`/`$2b$`/`$2y$`) verification, HS256 JWT issuance/validation, login, and profile retrieval.
+  - `auth_service.go`, `auth_service_test.go`: Argon2id hashing, Argon2id + bcrypt (`$2a$`/`$2b$`/`$2y$`) verification, HS256 JWT issuance/validation with `tv` (`token_version`), stateless DB session validation (`AuthenticateToken`), `Logout`, role/permission resolution (`["*"]` wildcard for super admin), and `AuthContext` permission checks.
+  - `rbac_service.go`, `rbac_service_test.go`: Role CRUD & atomic permission assignment, admin user lifecycle & password reset (`token_version` bump), non-super-admin privilege-escalation guards, anti-lockout invariants (self-delete/deactivate, last active super admin, `is_system` protection), and audit logging.
+  - `menu_service.go`, `menu_service_test.go`: Two-level admin sidebar navigation resolver (`GetNavigation` filtering by `is_visible`, `required_permission_code`, and `menu_roles`, pruning empty `'group'` nodes) and CMS menu management (icon whitelist, max depth 2, anti-cycle reorder, `reset-defaults`).
+  - `overview_service.go`: RBAC-scoped dashboard counts (`GET /api/admin/overview`) returning `null` for unauthorized modules.
   - `media.go`, `media_test.go`: Server-side image validation (`image/jpeg`, `image/png`, `image/webp` magic bytes + extension/Content-Type alignment, max `3 MiB`, max `6000x6000` dimensions, `width`/`height` extraction), video validation (`video/mp4`, `video/webm`, `video/quicktime` magic bytes + extension/Content-Type alignment, hard server cap `5242880` bytes / 5 MB), `MediaService.PresignUpload` (direct PUT upload URL generation + size/MIME validation for `profile`, `gear`, `gear_item`, `project_cover`, `project_gallery`, `project_video`), pre-uploaded `*_object_key` validation helpers, UUIDv4 & structured key generation (`projects/{project_id}/{cover|video|gallery}/{uuid}{ext}`, `gears/{gear_id}/items/{uuid}{ext}`), and orphan cleanup helper.
   - `profile_service.go`, `advantage_service.go`, `gear_service.go`, `photography_service.go`, `workflow_service.go`, `content_service_test.go`: Stage 3 domain logic (`GearService` refactored to 1-to-many parent `gears` categories + nested `gear_items` with presigned `image_url`), supporting multipart uploads & pre-uploaded `*_object_key`, short-lived presigned GET URL generation on reads, and orphan/old/cascade object cleanup on update/delete/failure.
   - `project_service.go`, `project_service_test.go`: Stage 4 & Stage 5 project domain logic (`PublicProjectCardResponse` omitting video/gallery for public home, `Slugify`, auto-unique slug generation, max 1 video <= 5 MB per project via multipart or pre-uploaded `video_object_key`, default `has_watermark=true`, multi-image gallery batch upload via multipart or `image_object_key`, presigned URL generation, rollback on DB failure, and cascade cleanup).
   - `share_link_service.go`, `share_link_service_test.go`: Stage 5 client share token generation (`crypto/rand` 32 bytes), link active/expiry validation, per-IP `status` (`allowed`/`blocked`) and per-IP `expires_at` enforcement, `strict`/`monitor` IP policy, access audit logging, `has_multi_ip_warning` detection (`unique_ip_count > 1`), presigned full project video + gallery delivery, and admin management including `OptionalTime` null clearing on per-IP expiry.
 - `internal/repository/`:
   - `doc.go`: Package overview.
-  - `auth_repository.go`: Parameterized queries for `admin_users`.
+  - `auth_repository.go`: Parameterized queries for `admin_users`, active roles/permissions lookup, `last_login_at`, and `token_version` increment.
+  - `rbac_repository.go`, `menu_repository.go`, `overview_repository.go`: Transactional parameterized queries for `permissions`, `roles`, `role_permissions`, `admin_user_roles`, `admin_menus`, `menu_roles`, `admin_audit_logs`, and conditional dashboard aggregate counts.
   - `profile_repository.go`: Single-row `personal_information` get & upsert (`id = TRUE`, `ON CONFLICT (id) DO UPDATE`).
   - `advantage_repository.go`: Paginated CRUD & transactional reorder for `advantages`.
   - `gear_repository.go`: Parameterized CRUD for parent `gears` categories and child `gear_items` (`ListItemsByGearIDs` batch lookup, transactional `DeleteWithMediaKeys` returning all child `image_object_key` before `ON DELETE CASCADE`, `CreateItem`, `UpdateItem`, `DeleteItem`).
@@ -50,9 +55,11 @@
   - `share_link_repository.go`: Parameterized queries for `client_share_links`, `client_share_ip_rules` (`INET` IP via `host(ip_address)` / `$2::inet`), and `client_share_access_logs` (`endpoint_accessed`, `ListSummaries` with `COUNT(DISTINCT ip_address)`).
 - `internal/storage/`:
   - `doc.go`, `neon.go`, `neon_test.go`: `ObjectStore` interface and `NeonClient` (`UsePathStyle: true`, SigV4, strict relative `objectKey` validation, presigned GET & PUT URLs, bounded timeouts) for `bucket-portfolio-brian-chandra`.
-- `.agents/skills/references/schema.sql`: PostgreSQL schema reference including `client_share_links`, `client_share_ip_rules`, and `client_share_access_logs`.
+- `migrations/001_rbac_and_menus.sql`: Idempotent Neon PostgreSQL migration + seed for RBAC (`admin_users` columns, `roles`, `permissions`, `admin_user_roles`, `role_permissions`, `admin_menus`, `menu_roles`, `admin_audit_logs`), 39 canonical permissions, 4 starter roles, bootstrap super admin promotion, and default menus.
+- `.agents/skills/references/schema.sql`: PostgreSQL schema reference including `client_share_*` and RBAC / flexible menu tables.
 - `.env.example` & `.gitignore`: Environment template and ignore rules.
-- `API_CONTRACT.md`: AI-readable backend HTTP API contract, TypeScript DTOs, route inventory, presigned upload guide, and frontend audit checklist.
+- `api_contract.md`: AI-readable backend HTTP API contract targeting `https://demo-portfolio-brian-chandra-backen.vercel.app`, executable frontend integration directive, TypeScript DTOs, all 71 routes, presigned upload guide, and frontend audit checklist.
+- `rbac_menu_analysis.md`: Architecture specification and implementation plan for Multi-User RBAC & Flexible Admin Menu.
 - `.agents/docs/ARCHITECTURE.md` & `.agents/docs/AI_WORKLOG.md`: Architecture reference and chronological AI change log.
 
 ## Registered HTTP Routes
@@ -71,8 +78,15 @@
 - `GET /api/share/{token}/projects/{slug}` (returns one authorized project with presigned cover, video, and ordered `images`)
 
 ### Protected CMS Admin Routes (`RequireAdminAuth`)
-- `GET /api/admin/me`
-- `POST /api/admin/media/presign-upload` (generate short-lived presigned PUT URL & `object_key`)
+- `POST /api/auth/logout` *(Authenticated active session — bumps `token_version`)*
+- `GET /api/admin/me` (`admin`, `roles`, `permissions`, `menus`)
+- `GET /api/admin/navigation` (filtered 2-level sidebar tree with empty group pruning)
+- `GET /api/admin/overview` (`dashboard:read` — module totals scoped by permissions)
+- `GET /api/admin/permissions` (`roles:read` | `menus:read`)
+- `GET /api/admin/roles` (`roles:read` | `users:read` | `menus:read`), `GET /api/admin/roles/{id}`, `POST /api/admin/roles`, `PUT /api/admin/roles/{id}`, `PUT /api/admin/roles/{id}/permissions`, `DELETE /api/admin/roles/{id}`
+- `GET /api/admin/users`, `GET /api/admin/users/{id}`, `POST /api/admin/users`, `PUT /api/admin/users/{id}`, `PATCH /api/admin/users/{id}/password`, `DELETE /api/admin/users/{id}`
+- `GET /api/admin/menus`, `GET /api/admin/menus/{id}`, `POST /api/admin/menus`, `PUT /api/admin/menus/{id}`, `PATCH /api/admin/menus/reorder`, `DELETE /api/admin/menus/{id}`, `POST /api/admin/menus/reset-defaults`
+- `POST /api/admin/media/presign-upload` (dynamic RBAC by `purpose`; generates short-lived presigned PUT URL & `object_key`)
 - `PUT /api/admin/profile` (`application/json` incl. `profile_image_object_key` or `multipart/form-data`)
 - `GET /api/admin/advantages`, `POST /api/admin/advantages`, `PATCH /api/admin/advantages/reorder`, `PUT /api/admin/advantages/{id}`, `DELETE /api/admin/advantages/{id}`
 - `GET /api/admin/gears`, `GET /api/admin/gears/{id}`, `POST /api/admin/gears`, `PUT /api/admin/gears/{id}`, `DELETE /api/admin/gears/{id}`, `POST /api/admin/gears/{id}/items`, `PUT /api/admin/gears/{id}/items/{itemId}`, `DELETE /api/admin/gears/{id}/items/{itemId}` (`multipart/form-data` or JSON `image_object_key`)

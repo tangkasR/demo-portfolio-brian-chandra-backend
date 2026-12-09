@@ -142,6 +142,7 @@ func parsePagePagination(r *http.Request) (limit, offset, page int) {
 
 func writeServiceError(w http.ResponseWriter, r *http.Request, logger *slog.Logger, err error) {
 	var valErr service.ValidationError
+	var conflictErr service.ConflictError
 	switch {
 	case errors.As(err, &valErr):
 		writeJSONError(w, http.StatusBadRequest, valErr.Message)
@@ -151,12 +152,17 @@ func writeServiceError(w http.ResponseWriter, r *http.Request, logger *slog.Logg
 		writeJSONError(w, http.StatusUnsupportedMediaType, err.Error())
 	case errors.Is(err, service.ErrMediaTooLarge), errors.Is(err, service.ErrVideoTooLarge):
 		writeJSONError(w, http.StatusRequestEntityTooLarge, err.Error())
-	case errors.Is(err, service.ErrShareLinkInactive),
+	case errors.Is(err, service.ErrSessionInvalid), errors.Is(err, service.ErrAccountDisabled), errors.Is(err, service.ErrInvalidToken):
+		writeJSONError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, service.ErrForbidden),
+		errors.Is(err, service.ErrShareLinkInactive),
 		errors.Is(err, service.ErrShareLinkExpired),
 		errors.Is(err, service.ErrIPBlocked),
 		errors.Is(err, service.ErrIPExpired),
 		errors.Is(err, service.ErrStrictIPPolicy):
 		writeJSONError(w, http.StatusForbidden, err.Error())
+	case errors.As(err, &conflictErr):
+		writeJSONError(w, http.StatusConflict, conflictErr.Message)
 	case errors.Is(err, service.ErrConflict):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, service.ErrNotFound):

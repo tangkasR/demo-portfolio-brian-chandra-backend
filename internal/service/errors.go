@@ -19,6 +19,15 @@ var ErrNotFound = errors.New("resource not found")
 var ErrConflict = errors.New("resource already exists")
 
 var (
+	// ErrForbidden indicates an authenticated user lacks the required permission.
+	ErrForbidden = errors.New("forbidden: missing required permission")
+	// ErrSessionInvalid indicates a missing, expired, disabled, or revoked admin session.
+	ErrSessionInvalid = errors.New("session is invalid or has been revoked")
+	// ErrAccountDisabled indicates an admin account is deactivated.
+	ErrAccountDisabled = errors.New("account is disabled")
+)
+
+var (
 	// ErrShareLinkInactive indicates the client share link has been deactivated.
 	ErrShareLinkInactive = errors.New("share link is inactive")
 	// ErrShareLinkExpired indicates the client share link has passed its expiration timestamp.
@@ -38,6 +47,19 @@ type ValidationError struct {
 
 func (e ValidationError) Error() string {
 	return e.Message
+}
+
+// ConflictError represents a domain conflict or anti-lockout constraint violation (HTTP 409).
+type ConflictError struct {
+	Message string
+}
+
+func (e ConflictError) Error() string {
+	return e.Message
+}
+
+func (e ConflictError) Is(target error) bool {
+	return target == ErrConflict
 }
 
 func normalizePagination(limit, offset int) (int, int) {

@@ -116,14 +116,23 @@ CREATE TABLE project_images (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 7. Admin Users (Login CMS)
+-- 7. Admin Users (Login CMS & Multi-User RBAC)
 CREATE TABLE admin_users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     username VARCHAR(80) NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
+    full_name VARCHAR(150),
+    email VARCHAR(150),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    is_super_admin BOOLEAN NOT NULL DEFAULT FALSE,
+    token_version INTEGER NOT NULL DEFAULT 1,
+    last_login_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE UNIQUE INDEX uq_admin_users_email_lower ON admin_users (LOWER(email)) WHERE email IS NOT NULL;
+CREATE INDEX idx_admin_users_active ON admin_users (is_active);
 
 CREATE INDEX idx_advantages_order ON advantages (is_active, sort_order);
 CREATE INDEX idx_gears_order ON gears (is_active, sort_order);
@@ -195,3 +204,97 @@ CREATE INDEX idx_client_share_ip_rules_link_seen ON client_share_ip_rules (share
 CREATE INDEX idx_client_share_access_logs_link_time ON client_share_access_logs (share_link_id, accessed_at DESC);
 
 CREATE TRIGGER trg_client_share_links_updated_at BEFORE UPDATE ON client_share_links FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 9. RBAC & Flexible Admin Menu
+CREATE TABLE roles (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    code VARCHAR(64) NOT NULL UNIQUE,
+    name VARCHAR(100) NOT NULL,
+    description VARCHAR(500),
+    is_system BOOLEAN NOT NULL DEFAULT FALSE,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE permissions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    code VARCHAR(100) NOT NULL UNIQUE,
+    resource VARCHAR(64) NOT NULL,
+    action VARCHAR(32) NOT NULL,
+    label VARCHAR(150) NOT NULL,
+    description VARCHAR(500),
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE admin_user_roles (
+    admin_user_id UUID NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
+    role_id UUID NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    assigned_by UUID REFERENCES admin_users(id) ON DELETE SET NULL,
+    PRIMARY KEY (admin_user_id, role_id)
+);
+
+CREATE TABLE role_permissions (
+    role_id UUID NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    permission_id UUID NOT NULL REFERENCES permissions(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (role_id, permission_id)
+);
+
+CREATE TABLE admin_menus (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    parent_id UUID REFERENCES admin_menus(id) ON DELETE CASCADE,
+    menu_key VARCHAR(64) NOT NULL UNIQUE,
+    label VARCHAR(100) NOT NULL,
+    icon_key VARCHAR(64) NOT NULL DEFAULT 'folder',
+    menu_type VARCHAR(20) NOT NULL DEFAULT 'item' CHECK (menu_type IN ('group', 'item', 'external')),
+    route_path VARCHAR(255),
+    open_in_new_tab BOOLEAN NOT NULL DEFAULT FALSE,
+    required_permission_code VARCHAR(100) REFERENCES permissions(code) ON UPDATE CASCADE ON DELETE SET NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_visible BOOLEAN NOT NULL DEFAULT TRUE,
+    is_system BOOLEAN NOT NULL DEFAULT FALSE,
+    default_label VARCHAR(100),
+    default_icon_key VARCHAR(64),
+    default_sort_order INTEGER,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_admin_menus_no_self_parent CHECK (parent_id IS NULL OR parent_id <> id),
+    CONSTRAINT chk_admin_menus_group_root CHECK (menu_type <> 'group' OR parent_id IS NULL),
+    CONSTRAINT chk_admin_menus_route_required CHECK (
+        (menu_type = 'group' AND route_path IS NULL)
+        OR (menu_type IN ('item', 'external') AND route_path IS NOT NULL AND LENGTH(TRIM(route_path)) > 0)
+    )
+);
+
+CREATE TABLE menu_roles (
+    menu_id UUID NOT NULL REFERENCES admin_menus(id) ON DELETE CASCADE,
+    role_id UUID NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    PRIMARY KEY (menu_id, role_id)
+);
+
+CREATE TABLE admin_audit_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    actor_user_id UUID REFERENCES admin_users(id) ON DELETE SET NULL,
+    actor_name VARCHAR(150) NOT NULL,
+    action VARCHAR(80) NOT NULL,
+    target_type VARCHAR(50) NOT NULL,
+    target_id UUID,
+    summary VARCHAR(500) NOT NULL,
+    ip_address VARCHAR(64),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_roles_active ON roles (is_active);
+CREATE INDEX idx_permissions_resource ON permissions (resource, sort_order, code);
+CREATE INDEX idx_admin_user_roles_role_id ON admin_user_roles (role_id);
+CREATE INDEX idx_role_permissions_permission_id ON role_permissions (permission_id);
+CREATE INDEX idx_admin_menus_parent_sort ON admin_menus (parent_id, sort_order, created_at);
+CREATE INDEX idx_admin_menus_visible ON admin_menus (is_visible);
+CREATE INDEX idx_menu_roles_role_id ON menu_roles (role_id);
+CREATE INDEX idx_admin_audit_logs_created_at ON admin_audit_logs (created_at DESC);
+
+CREATE TRIGGER trg_roles_updated_at BEFORE UPDATE ON roles FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE TRIGGER trg_admin_menus_updated_at BEFORE UPDATE ON admin_menus FOR EACH ROW EXECUTE FUNCTION set_updated_at();

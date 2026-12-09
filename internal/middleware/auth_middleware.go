@@ -15,11 +15,14 @@ import (
 
 const maxAuthHeaderBytes = 8192
 
-type adminContextKey struct{}
+type (
+	adminContextKey struct{}
+	authContextKey  struct{}
+)
 
-// TokenValidator verifies bearer JWT tokens and returns admin claims.
-type TokenValidator interface {
-	ValidateToken(token string) (service.TokenClaims, error)
+// SessionAuthenticator validates a bearer JWT and resolves the active user's RBAC session context.
+type SessionAuthenticator interface {
+	AuthenticateToken(ctx context.Context, token string) (service.AuthContext, error)
 }
 
 // WithAdminID stores the authenticated admin ID on ctx.
@@ -29,6 +32,9 @@ func WithAdminID(ctx context.Context, adminID string) context.Context {
 
 // AdminIDFromContext retrieves the authenticated admin ID from ctx.
 func AdminIDFromContext(ctx context.Context) (string, bool) {
+	if authCtx, ok := AuthContextFromContext(ctx); ok && strings.TrimSpace(authCtx.UserID) != "" {
+		return authCtx.UserID, true
+	}
 	id, ok := ctx.Value(adminContextKey{}).(string)
 	if !ok || strings.TrimSpace(id) == "" {
 		return "", false
@@ -36,35 +42,72 @@ func AdminIDFromContext(ctx context.Context) (string, bool) {
 	return id, true
 }
 
-// RequireAdminAuth protects CMS admin routes by requiring a valid Authorization Bearer JWT.
-func RequireAdminAuth(validator TokenValidator, logger *slog.Logger) func(http.Handler) http.Handler {
+// WithAuthContext stores the full authenticated RBAC context on ctx (along with adminID for backward compatibility).
+func WithAuthContext(ctx context.Context, authCtx service.AuthContext) context.Context {
+	ctx = WithAdminID(ctx, authCtx.UserID)
+	return context.WithValue(ctx, authContextKey{}, authCtx)
+}
+
+// AuthContextFromContext retrieves the authenticated RBAC AuthContext from ctx.
+func AuthContextFromContext(ctx context.Context) (service.AuthContext, bool) {
+	authCtx, ok := ctx.Value(authContextKey{}).(service.AuthContext)
+	if !ok || strings.TrimSpace(authCtx.UserID) == "" {
+		return service.AuthContext{}, false
+	}
+	return authCtx, true
+}
+
+// RequireAdminAuth protects CMS admin routes by requiring an active session JWT verified against DB token_version & is_active.
+func RequireAdminAuth(authenticator SessionAuthenticator, logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if validator == nil {
+			if authenticator == nil {
 				if logger != nil {
-					logger.ErrorContext(r.Context(), "admin auth middleware misconfigured: validator is nil")
+					logger.ErrorContext(r.Context(), "admin auth middleware misconfigured: authenticator is nil")
 				}
-				writeUnauthorizedJSON(w)
+				writeUnauthorizedJSON(w, "session is invalid or has been revoked")
 				return
 			}
 
 			token, ok := extractBearerToken(r.Header.Get("Authorization"))
 			if !ok {
-				writeUnauthorizedJSON(w)
+				writeUnauthorizedJSON(w, "session is invalid or has been revoked")
 				return
 			}
 
-			claims, err := validator.ValidateToken(token)
+			authCtx, err := authenticator.AuthenticateToken(r.Context(), token)
 			if err != nil {
 				if logger != nil {
 					logger.WarnContext(r.Context(), "unauthorized admin request", "method", r.Method, "path", r.URL.Path)
 				}
-				writeUnauthorizedJSON(w)
+				writeUnauthorizedJSON(w, "session is invalid or has been revoked")
 				return
 			}
 
-			ctx := WithAdminID(r.Context(), claims.AdminID)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(WithAuthContext(r.Context(), authCtx)))
+		})
+	}
+}
+
+// RequirePermission enforces that the authenticated admin holds the given permission code (or is super admin).
+func RequirePermission(code string) func(http.Handler) http.Handler {
+	return RequireAnyPermission(code)
+}
+
+// RequireAnyPermission enforces that the authenticated admin holds at least one of codes (or is super admin).
+func RequireAnyPermission(codes ...string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authCtx, ok := AuthContextFromContext(r.Context())
+			if !ok {
+				writeUnauthorizedJSON(w, "session is invalid or has been revoked")
+				return
+			}
+			if !authCtx.HasAnyPermission(codes...) {
+				writeForbiddenJSON(w)
+				return
+			}
+			next.ServeHTTP(w, r)
 		})
 	}
 }
@@ -80,11 +123,17 @@ func extractBearerToken(header string) (string, bool) {
 	return parts[1], true
 }
 
-func writeUnauthorizedJSON(w http.ResponseWriter) {
+func writeUnauthorizedJSON(w http.ResponseWriter, message string) {
 	w.Header().Set("WWW-Authenticate", "Bearer")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusUnauthorized)
-	_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+	_, _ = w.Write([]byte(`{"error":"` + message + `"}`))
+}
+
+func writeForbiddenJSON(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write([]byte(`{"error":"forbidden: missing required permission"}`))
 }
 
 type rateLimitEntry struct {
